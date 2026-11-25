@@ -586,6 +586,10 @@ Para restaurar: extrair e copiar `10-formula` por cima de `projetos/10-formula`.
 
 ## 14. Pendências e próximos passos
 
+**Onde paramos (24/11/2026):** jogo renomeado para Classic Racing GT - DC Edition; publicado no GitHub
+(`mmhmson/projetos-dreamcast`, só o jogo e o port do Doom). Próximo passo combinado: testar **outros modelos 3D de
+carro** (`.obj`) com o `conv_obj.py`.
+
 **Prioritário**
 - **Testar no Dreamcast de verdade** (GDEMU/CD-R). Confirma o desempenho real, decide o DMA de vértices e mostra quanto sobra para efeitos pesados.
 
