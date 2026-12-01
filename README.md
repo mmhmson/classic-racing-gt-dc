@@ -46,6 +46,11 @@ Piloto automático (demonstração): `make DEMO=1` no shell do DreamSDK.
 Para o console real com GDEMU: copie o `.cdi` para uma pasta numerada do cartão SD,
 renomeado para `disc.cdi`.
 
+## Licença
+
+Código deste repositório sob a licença **MIT** (ver `LICENSE`), **exceto** `ports/doom-dc/`,
+que segue a **GPL v2** (derivado do doomgeneric).
+
 ## Créditos e licenças de terceiros
 
 - **Traçado de Interlagos:** © colaboradores do **OpenStreetMap**, licença **ODbL**

@@ -50,6 +50,7 @@ projetos/07-peugeot206/fonte/
 
 # ---- modelo .obj de terceiros e tudo derivado dele (licença não permite/indefinida p/ redistribuir) ----
 projetos/10-formula/modelo_obj/
+projetos/10-formula/modelos_novos/
 projetos/10-formula/carro_obj.h
 # texturas geradas (contêm as pinturas do .obj): rode "py -I gerar_texturas.py" (o Makefile faz isso)
 projetos/10-formula/texturas.bin
