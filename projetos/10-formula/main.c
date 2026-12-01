@@ -175,6 +175,7 @@ typedef struct {
     uint8_t zebra;          /* 1 = trecho de curva: zebra vermelha/branca */
     uint8_t amb;            /* bits AMB_* (mata/água reais do OSM) */
     uint8_t box;            /* 1 = pit lane do lado esquerdo */
+    uint8_t pitmuro;        /* 1 = muro do pit (entre a pista e o pit lane); 0 na entrada/saída (aberto) */
     uint8_t brita;          /* caixa de brita na área de escape: bit 1 = esquerda, 2 = direita */
 } fatia_t;
 
@@ -322,6 +323,10 @@ static void montar_pista(void) {
             if(i % PASSO == 0 && i / PASSO < NF) F[i / PASSO].box = 1;
     }
     for(int k = 0; k < NF; k++) if(F[k].box) F[k].brita &= ~1;      /* nada de brita no pit */
+    /* MURO DO PIT: só onde o pit lane já começou há 60 m e ainda continua por 60 m —
+     * a entrada e a saída ficam ABERTAS (antes o muro ligava direto no muro de fora) */
+    for(int k = 0; k < NF; k++)
+        F[k].pitmuro = F[k].box && F[(k + NF - 15) % NF].box && F[(k + 15) % NF].box;
     /* TRAJETÓRIA IDEAL: curvatura suavizada (±60 m) -> lateral (ápice por dentro) */
     for(int k = 0; k < NF; k++) {
         float sm = 0;
@@ -457,6 +462,7 @@ static pvr_poly_hdr_t hdr_pneus, hdr_concreto, hdr_placas_muro, hdr_nuvem, hdr_c
 extern const uint8_t tex_bin[];
 static pvr_poly_hdr_t hdr_cidade, hdr_cidade_luz, hdr_marcas, hdr_roda_borr, hdr_sombra_carro, hdr_nuvem, hdr_brilho_luz;
 static int mip_4444, mip_spec;
+static pvr_ptr_t tex_ambiente;    /* 64x64 do reflexo do céu (pintura metálica) */
 static int caixa_vidro;           /* desenhar_caixa: fachada de vidro (reflete o céu) */
 static pvr_poly_hdr_t hdr_nuv_mov;
 static pvr_poly_hdr_t hdr_fach[6], hdr_jan_luz, hdr_bairros, hdr_borda, hdr_grelha, hdr_bairros_luz, hdr_transito, hdr_faixas;
@@ -673,6 +679,53 @@ static inline uint32_t cao(uint32_t c, int k, int i) {
 /* BRILHO DO SOL NO ASFALTO (Sega Rally / Le Mans): reflexo do sol baixo ou
  * da pista molhada, como cor SOMADA no vértice (o asfalto tem especular) */
 static int asf_brilho_on;
+#ifndef ZEBRA_ALTA
+#define ZEBRA_ALTA 1             /* zebra elevada (perfil com chanfro) perto da câmera */
+#endif
+#ifndef ZEBRA_H
+#define ZEBRA_H 0.07f            /* altura do topo da zebra (m) */
+#endif
+#ifndef ZEBRA_DIST
+#define ZEBRA_DIST 90.0f         /* até onde (m) a zebra é desenhada elevada */
+#endif
+#ifndef ZEBRA_BRILHO
+#define ZEBRA_BRILHO 1           /* brilho do sol na tinta da zebra */
+#endif
+static float zeb_k;
+static float asf_Lv[3], asf_Nv[3], asf_k;   /* (definidas também logo abaixo) */
+#ifndef GRAMA_TUFOS
+#define GRAMA_TUFOS 1            /* fileiras de capim (recorte) na beira da pista, perto */
+#endif
+#ifndef CHAO_RELEVO
+#define CHAO_RELEVO 1            /* relevo por hardware também na brita e na grama */
+#endif
+/* ZEBRA: segmento sg (0..2) do perfil elevado entre as fatias a e b (ou a faixa plana, se !alta).
+ * Perfil ao longo de t (de p[faixa] a p[faixa+1]); na zebra da esquerda o lado da pista é t = 1 */
+static void zebra_seg(const vis_t *a, const vis_t *b, int faixa, int alta, int sg, vvt_t q[4]) {
+    static const float TD[4] = { 0, 0.30f, 0.85f, 1 }, TE[4] = { 0, 0.15f, 0.70f, 1 }, HZ[4] = { 0, 1, 1, 0 };
+    const float *T = faixa == 6 ? TD : TE;
+    float t0 = alta ? T[sg] : 0, t1 = alta ? T[sg + 1] : 1;
+    float h0 = alta ? HZ[sg] * ZEBRA_H : 0, h1 = alta ? HZ[sg + 1] * ZEBRA_H : 0;
+    const vis_t *ab[4] = { a, a, b, b };
+    /* nas pontas (fatia vizinha sem zebra) a altura desce a zero: a zebra não fica "aberta" */
+    float ea = (F[a->k].zebra && F[(a->k + NF - 1) % NF].zebra) ? 1.0f : 0.0f;
+    float eb = (F[b->k].zebra && F[(b->k + NF - 1) % NF].zebra) ? 1.0f : 0.0f;
+    if(b->k + 1 == a->k || (a->k == 0 && b->k == NF - 1)) {   /* fatias na ordem inversa (olhando para trás) */
+        ea = (F[a->k].zebra && F[(a->k + 1) % NF].zebra) ? 1.0f : 0.0f;
+        eb = (F[b->k].zebra && F[(b->k + 1) % NF].zebra) ? 1.0f : 0.0f;
+    }
+    const float tt[4] = { t0, t1, t1, t0 }, hh[4] = { h0 * ea, h1 * ea, h1 * eb, h0 * eb };
+    for(int i = 0; i < 4; i++) {
+        const vv_t *p0 = &ab[i]->p[faixa], *p1 = &ab[i]->p[faixa + 1];
+        q[i].x = p0->x + (p1->x - p0->x) * tt[i] + asf_Nv[0] * hh[i];
+        q[i].y = p0->y + (p1->y - p0->y) * tt[i] + asf_Nv[1] * hh[i];
+        q[i].z = p0->z + (p1->z - p0->z) * tt[i] + asf_Nv[2] * hh[i];
+        q[i].u = tt[i]; q[i].v = i < 2 ? 0 : 1;
+    }
+}
+static inline int zebra_alta(const vis_t *a, const vis_t *b, int faixa) {
+    return ZEBRA_ALTA && F[a->k].zebra && a->p[faixa].z > -ZEBRA_DIST && b->p[faixa].z > -ZEBRA_DIST;
+}
 static float asf_Lv[3], asf_Nv[3], asf_k;
 static uint32_t asf_cor;
 static uint32_t brilho_asf(const vv_t *p) {
@@ -683,6 +736,18 @@ static uint32_t brilho_asf(const vv_t *p) {
     if(s <= 0.55f) return 0;
     s = (s - 0.55f) / 0.45f; s *= s; s *= s;
     float k = s * asf_k;
+    if(k < 0.02f) return 0;
+    return cor_escala(asf_cor, k) & 0x00FFFFFF;
+}
+/* brilho do sol numa superfície de normal n (espaço da câmera), força k: reflexo especular */
+static uint32_t brilho_n(float px, float py, float pz, const float *n, float k0) {
+    float il = __frsqrt(px * px + py * py + pz * pz);
+    float vx = px * il, vy = py * il, vz = pz * il;
+    float nd = 2.0f * (n[0] * vx + n[1] * vy + n[2] * vz);
+    float s = (vx - nd * n[0]) * asf_Lv[0] + (vy - nd * n[1]) * asf_Lv[1] + (vz - nd * n[2]) * asf_Lv[2];
+    if(s <= 0.50f) return 0;
+    s = (s - 0.50f) / 0.50f; s *= s; s *= s;
+    float k = s * k0;
     if(k < 0.02f) return 0;
     return cor_escala(asf_cor, k) & 0x00FFFFFF;
 }
@@ -950,14 +1015,13 @@ static void desenhar_relevo_tr(void) {
             vis_t *a = &vis[j], *b = &vis[j + 1];
             if(!F[a->k].zebra) continue;
             for(int fx = 2; fx <= 6; fx += 4) {
-                const vv_t *P4[4] = { &a->p[fx], &a->p[fx + 1], &b->p[fx + 1], &b->p[fx] };
-                static const float U[4] = { 0, 1, 1, 0 }, V[4] = { 0, 0, 1, 1 };
-                vvt_t t[4]; int fora = 0;
-                for(int v = 0; v < 4; v++) {
-                    fora |= P4[v]->z > -PERTO;
-                    t[v].x = P4[v]->x; t[v].y = P4[v]->y; t[v].z = P4[v]->z; t[v].u = U[v]; t[v].v = V[v]; t[v].c = 0xFFFFFFFF; t[v].o = oz;
+                int alta = zebra_alta(a, b, fx);
+                for(int sg = 0; sg < (alta ? 3 : 1); sg++) {      /* mesmo perfil da zebra elevada */
+                    vvt_t t[4]; int fora = 0;
+                    zebra_seg(a, b, fx, alta, sg, t);
+                    for(int v = 0; v < 4; v++) { fora |= t[v].z > -PERTO; t[v].c = 0xFFFFFFFF; t[v].o = oz; }
+                    if(!fora) poligono_tex(t, 4);
                 }
-                if(!fora) poligono_tex(t, 4);
             }
         }
         /* muro: normal para a pista (-lado * direita); u = ao longo (sinal pelo lado), v = para baixo */
@@ -978,6 +1042,55 @@ static void desenhar_relevo_tr(void) {
             }
         }
     }
+#if CHAO_RELEVO
+    {   /* BRITA e GRAMA perto da pista: relevo com a luz no espaço da textura (u = lateral, v = ao longo) */
+        static pvr_poly_hdr_t hb, hg; static int ok3;
+        if(!ok3) {
+            pvr_poly_cxt_t cxt;
+            pvr_ptr_t tb = pvr_mem_malloc(128 * 128 * 2), tg = pvr_mem_malloc(128 * 128 * 2);
+            pvr_txr_load(tex_bin + TEXB_RELEVO_BRITA, tb, 128 * 128 * 2);
+            pvr_txr_load(tex_bin + TEXB_RELEVO_GRAMA, tg, 128 * 128 * 2);
+            for(int k2 = 0; k2 < 2; k2++) {
+                pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_BUMP | PVR_TXRFMT_TWIDDLED, 128, 128, k2 ? tg : tb, PVR_FILTER_BILINEAR);
+                cxt.gen.specular = PVR_SPECULAR_ENABLE; cxt.txr.env = PVR_TXRENV_DECAL;
+                cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_DISABLE;
+                cxt.blend.src = PVR_BLEND_ZERO; cxt.blend.dst = PVR_BLEND_SRCALPHA;
+                cxt.depth.comparison = PVR_DEPTHCMP_GEQUAL; cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
+                pvr_poly_compile(k2 ? &hg : &hb, &cxt);
+            }
+            ok3 = 1;
+        }
+        const fatia_t *fc = &F[vis[0].k];
+        float Lr = LUZ[0] * fc->rx + LUZ[2] * fc->rz, Lf = LUZ[0] * fc->fx + LUZ[2] * fc->fz;
+        float ang = fmodf(atan2f(Lf, Lr) + 2 * PI_F, 2 * PI_F);
+        int nb2 = nvis < 22 ? nvis : 22;
+        for(int pb = 0; pb < 2; pb++) {              /* 0 = grama cortada, 1 = brita */
+            pvr_prim(pb ? &hb : &hg, sizeof(pvr_poly_hdr_t));
+            float esc = pb ? 4.0f : 6.0f;           /* brita: o mesmo passo da cor; grama: folhas finas */
+            for(int fx = 1; fx <= 7; fx += 6) {
+                int bit = fx == 1 ? 1 : 2;
+                for(int j = 0; j + 1 < nb2; j++) {
+                    vis_t *a = &vis[j], *b = &vis[j + 1];
+                    const fatia_t *fa = &F[a->k];
+                    if(((fa->brita & bit) != 0) != pb || fa->box) continue;
+                    float dist = -a->p[fx].z;
+                    float h = (pb ? 0.65f : 0.45f) * sol * limitar((80.0f - dist) / 40.0f, 0, 1);
+                    if(h < 0.02f) continue;
+                    uint32_t o = pvr_pack_bump(h, (pb ? 45.0f : 55.0f) * PI_F / 180.0f, ang);
+                    const vv_t *P4[4] = { &a->p[fx], &a->p[fx + 1], &b->p[fx + 1], &b->p[fx] };
+                    const float *S4[4] = { a->st[fx], a->st[fx + 1], b->st[fx + 1], b->st[fx] };
+                    vvt_t t[4]; int fora = 0;
+                    for(int v = 0; v < 4; v++) {
+                        fora |= P4[v]->z > -PERTO;
+                        t[v].x = P4[v]->x; t[v].y = P4[v]->y; t[v].z = P4[v]->z;
+                        t[v].u = S4[v][0] * esc; t[v].v = S4[v][1] * esc; t[v].c = 0xFFFFFFFF; t[v].o = o;
+                    }
+                    if(!fora) poligono_tex(t, 4);
+                }
+            }
+        }
+    }
+#endif
     pvr_prim(&hdr_relevo, sizeof(hdr_relevo));
     int nj = nvis < 26 ? nvis : 26;
     for(int j = 0; j + 1 < nj; j++) {
@@ -1003,6 +1116,47 @@ static void desenhar_relevo_tr(void) {
 #endif
         }
         poligono_tex(t, 4);
+    }
+}
+/* TUFOS DE CAPIM: duas fileiras de folhas em pé (recorte) logo depois da zebra/borda,
+ * nos primeiros metros perto da câmera: a grama ganha altura de verdade de perfil */
+static void hdr_bin(pvr_poly_hdr_t *h, int ofs, int w, int hh, int fmt4444, int lista, int fog, int alfa_mod, int soma);
+static pvr_poly_hdr_t hdr_tufo;
+static int tufo_ok;
+static void desenhar_tufos_pt(void) {
+    if(!GRAMA_TUFOS) return;
+    if(!tufo_ok) { hdr_bin(&hdr_tufo, TEXB_TUFO, 64, 32, 1, PVR_LIST_PT_POLY, 1, 1, 0); tufo_ok = 1; }
+    pvr_prim(&hdr_tufo, sizeof(hdr_tufo));
+    int nj = nvis < 24 ? nvis : 24;
+    uint32_t c = cor_escala(0xFFFFFFFF, limitar(brilho * (luz_base + luz_dir * 0.8f) * 1.05f, 0, 1));
+    static const float FIL[2][2] = { { 0.35f, 0.16f }, { 0.95f, 0.22f } };   /* (metros para fora, altura) */
+    for(int j = 0; j + 1 < nj; j++) {
+        const vis_t *a = &vis[j], *b = &vis[j + 1];
+        const fatia_t *fa = &F[a->k];
+        if(fa->box) continue;
+        for(int lado = 0; lado < 2; lado++) {
+            int i0 = lado ? 7 : 2, i1 = lado ? 8 : 1;          /* da borda da zebra para fora */
+            if((fa->brita & (lado ? 2 : 1))) continue;          /* brita: sem capim */
+            float largura = fabsf(LAT[i1] - LAT[i0]);
+            for(int f = 0; f < 2; f++) {
+                float t = FIL[f][0] / largura, h = FIL[f][1];
+                vvt_t q[4];
+                const vis_t *ab[4] = { a, b, b, a };
+                const float hh[4] = { 0, 0, h, h };
+                float u0 = (a->k & 3) * 0.25f + f * 0.37f;
+                const float uu[4] = { u0, u0 + 0.25f, u0 + 0.25f, u0 }, vv[4] = { 1, 1, 0, 0 };
+                int fora = 0;
+                for(int v = 0; v < 4; v++) {
+                    const vv_t *p0 = &ab[v]->p[i0], *p1 = &ab[v]->p[i1];
+                    q[v].x = p0->x + (p1->x - p0->x) * t + asf_Nv[0] * hh[v];
+                    q[v].y = p0->y + (p1->y - p0->y) * t + asf_Nv[1] * hh[v];
+                    q[v].z = p0->z + (p1->z - p0->z) * t + asf_Nv[2] * hh[v];
+                    q[v].u = uu[v]; q[v].v = vv[v]; q[v].c = c; q[v].o = 0;
+                    fora |= q[v].z > -PERTO;
+                }
+                if(!fora) poligono_tex(q, 4);
+            }
+        }
     }
 }
 /* ZEBRAS EM RELEVO: dentes serrilhados na borda de fora (só perto) */
@@ -1083,6 +1237,7 @@ static void desenhar_pista(void) {
         asf_Lv[1] = cam_u[0] * LUZ[0] + cam_u[1] * LUZ[1] + cam_u[2] * LUZ[2];
         asf_Lv[2] = -(cam_f[0] * LUZ[0] + cam_f[1] * LUZ[1] + cam_f[2] * LUZ[2]);
         asf_Nv[0] = cam_r[1]; asf_Nv[1] = cam_u[1]; asf_Nv[2] = -cam_f[1];
+        zeb_k = ZEBRA_BRILHO ? (0.30f + 0.15f * tt + 0.60f * molhado) * sol : 0;   /* tinta brilha mesmo seca */
     }
     uint32_t cor_brita = cor_escala(cor_mistura(0xFFD2C4A6, 0xFF8E8676, molhado * 0.6f), brilho);
     /* faixas 0 e 8 (grama de longe) não são mais desenhadas: o TERRENO faz esse papel */
@@ -1111,13 +1266,36 @@ static void desenhar_pista(void) {
                 continue;
             }
             if(zebra) {
-                /* zebra: cor vermelho/branco (vértice) x textura de tinta gasta com relevo */
+                /* zebra: cor vermelho/branco (vértice) x textura de tinta gasta com relevo.
+                 * PERTO, ELEVADA: perfil de 5 cm com rampa do lado da pista, topo e queda do lado
+                 * de fora; cada face com a luz do sol pela sua inclinação (a rampa virada para o sol
+                 * clareia, a outra escurece) e o BRILHO da tinta (mais forte molhada) */
                 uint32_t c = cor_escala(fa->zebra ? ((a->k & 1) ? 0xFFC8322D : 0xFFEDEDED) : 0xFF6C6F74, brilho);
-                vvt_t q[4];
-                const vv_t *pp[4] = { &a->p[faixa], &a->p[faixa + 1], &b->p[faixa + 1], &b->p[faixa] };
-                const float us[4] = { 0, 1, 1, 0 }, vs[4] = { 0, 0, 1, 1 };
-                for(int i = 0; i < 4; i++) { q[i].x = pp[i]->x; q[i].y = pp[i]->y; q[i].z = pp[i]->z; q[i].u = us[i]; q[i].v = vs[i]; q[i].c = c; }
-                poligono_tex(q, 4);
+                int alta = zebra_alta(a, b, faixa);
+                int nseg = alta ? 3 : 1;
+                for(int sg = 0; sg < nseg; sg++) {
+                    vvt_t q[4];
+                    zebra_seg(a, b, faixa, alta, sg, q);
+                    /* normal da face: cruzamento (ao longo da pista) x (através da faixa), virada para cima */
+                    float ex = q[3].x - q[0].x, ey = q[3].y - q[0].y, ez = q[3].z - q[0].z;
+                    float lx = q[1].x - q[0].x, ly = q[1].y - q[0].y, lz = q[1].z - q[0].z;
+                    float n[3] = { ey * lz - ez * ly, ez * lx - ex * lz, ex * ly - ey * lx };
+                    float il = __frsqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2] + 1e-12f);
+                    n[0] *= il; n[1] *= il; n[2] *= il;
+                    if(n[0] * asf_Nv[0] + n[1] * asf_Nv[1] + n[2] * asf_Nv[2] < 0) { n[0] = -n[0]; n[1] = -n[1]; n[2] = -n[2]; }
+                    uint32_t cf = c;
+                    if(alta) {
+                        float d = n[0] * asf_Lv[0] + n[1] * asf_Lv[1] + n[2] * asf_Lv[2];
+                        float d0 = asf_Nv[0] * asf_Lv[0] + asf_Nv[1] * asf_Lv[1] + asf_Nv[2] * asf_Lv[2];
+                        float sh = (0.55f + 0.45f * (d > 0 ? d : 0)) / (0.55f + 0.45f * (d0 > 0 ? d0 : 0));
+                        cf = cor_escala(c, limitar(sh, 0.6f, 1.3f));
+                    }
+                    for(int i = 0; i < 4; i++) {
+                        q[i].c = cf;
+                        q[i].o = zeb_k > 0.02f ? brilho_n(q[i].x, q[i].y, q[i].z, n, zeb_k) : 0;
+                    }
+                    poligono_tex(q, 4);
+                }
                 continue;
             }
             int ok = a->p[faixa].z <= -PERTO && a->p[faixa + 1].z <= -PERTO &&
@@ -1210,13 +1388,16 @@ static void desenhar_barreiras(void) {
     for(int lado = -1; lado <= 1; lado += 2) {
         vv_t ant_b, ant_t, ant_tt;
         float ant_u = 0;
-        int tem = 0;
+        int tem = 0, pit_ant = 0;
         for(int j = 0; j < n; j++) {
             const fatia_t *f = &F[vis[j].k];
             int k = vis[j].k;
             float lat = lado * 24.5f, alt = 1.2f;
-            int pit = lado < 0 && f->box;
+            int pit = lado < 0 && f->pitmuro;
             if(pit) { lat = -9.8f; alt = 1.1f; }
+            if(lado < 0 && tem && pit != pit_ant) tem = 0;        /* troca muro de fora <-> muro do pit: sem emenda (entrada aberta) */
+            if(lado < 0 && f->box && !pit) lat = -26.0f;          /* entrada/saída: o muro de fora fica atrás do pit lane */
+            pit_ant = pit;
             vv_t b, t, tt;
             float y0 = faixa_y(k, lat);
             float xm = f->x + f->rx * lat, zm = f->z + f->rz * lat;
@@ -1229,6 +1410,9 @@ static void desenhar_barreiras(void) {
                 int tipo;                                          /* 0 pneus, 1 concreto, 2 publicidade */
                 uint32_t c;
                 if(pit) { tipo = 1; c = 0xFFF0F0EC; }
+#ifndef ARQ_ANTIGA
+                else if(lado > 0 && k * PASSO >= 3990 - 14 && k * PASSO < (int)COMPR) { tipo = 1; c = 0xFF2F9A52; }   /* muro verde da arquibancada */
+#endif
                 else if(f->zebra) { tipo = 0; c = ((k >> 1) & 1) ? 0xFFD03028 : 0xFFF0F0F0; }
                 else if((k / 2) % 5 == 0) { tipo = 2; c = 0xFFFFFFFF; }
                 else { tipo = 1; c = 0xFFB4B8BE; }
@@ -1262,7 +1446,7 @@ static void desenhar_barreiras(void) {
                     vv_t c1, c2;
                     float lm = lado * 0.3f;
                     const fatia_t *fa2 = &F[vis[j - 1].k];
-                    float la = (pit ? -9.8f : lado * 24.5f);
+                    float la = (pit ? -9.8f : (lado < 0 && f->box) ? -26.0f : lado * 24.5f);
                     para_vista(fa2->x + fa2->rx * (la + lm), faixa_y(vis[j - 1].k, la) + alt + 2.5f, fa2->z + fa2->rz * (la + lm), 0, &c1);
                     para_vista(xm + f->rx * lm, y0 + alt + 2.5f, zm + f->rz * lm, 0, &c2);
                     uint32_t cc = 0xFFFFFFFF;
@@ -3330,6 +3514,7 @@ typedef struct {
     uint32_t cor_teto;
     uint8_t teto;
     uint8_t viz;                     /* bits 1/2: bloco vizinho encostado do lado -t / +t (sem parede lateral) */
+    uint8_t tipo;                    /* 0 = rampa com torcida (antiga); 2 = arquibancada principal da reta */
     uint8_t nb, pais[8];             /* bandeiras na torcida: quantas e de que país */
     float bu[8], bd[8], bf[8];       /* posição (ao longo -1..1, na rampa 0..1) e fase */
 } arq_t;
@@ -3622,6 +3807,655 @@ static void desenhar_arquibancada(const arq_t *a) {
     }
 }
 
+static void hdr_vq_mip(pvr_poly_hdr_t *h, int ofs, int fim, int n, int mod);
+/* ARQUIBANCADA PRINCIPAL (reta dos boxes), no estilo da de Interlagos: estrutura
+ * branca em dois setores de cadeiras azuis, camarotes de vidro no meio, base de
+ * concreto com janelas, cobertura branca em BALANÇO com treliças e pilares atrás,
+ * postes de alambrado na frente. Cada bloco tem 28 m; o perfil (o = para fora,
+ * y = altura) é o mesmo em todos. */
+static pvr_poly_hdr_t hdr_assentos;
+static int assentos_ok;
+/* ponto do bloco: ao longo (tt, metros a partir do meio), para fora (o) e altura (y) */
+static inline void arqp(const arq_t *a, float tt, float o, float y, float P[3]) {
+    P[0] = a->f[0] + a->t[0] * tt + a->o[0] * o;
+    P[1] = a->f[1] + y;
+    P[2] = a->f[2] + a->t[2] * tt + a->o[2] * o;
+}
+/* quadrilátero liso (cor x luz da face), descartado se estiver de costas */
+static void arq_quad(const float P[4][3], const float n[3], uint32_t cor) {
+    if(n[0] * (P[0][0] - cam_p[0]) + n[1] * (P[0][1] - cam_p[1]) + n[2] * (P[0][2] - cam_p[2]) >= 0) return;
+    uint32_t c = cor_escala(cor, limitar(0.30f + 0.80f * sombra_luz(n), 0, 1.05f));   /* branco continua branco na sombra */
+    vv_t q[4];
+    for(int v = 0; v < 4; v++) para_vista(P[v][0], P[v][1], P[v][2], c, &q[v]);
+    poligono(q, 4);
+}
+/* faixa do perfil entre (o0,y0) e (o1,y1), ao longo de todo o bloco; normal no plano o-y */
+static void arq_faixa(const arq_t *a, float o0, float y0, float o1, float y1, float no, float ny, uint32_t cor) {
+    float P[4][3];
+    arqp(a, -a->meio, o0, y0, P[0]); arqp(a, a->meio, o0, y0, P[1]);
+    arqp(a, a->meio, o1, y1, P[2]); arqp(a, -a->meio, o1, y1, P[3]);
+    float n[3] = { a->o[0] * no, ny, a->o[2] * no };
+    arq_quad(P, n, cor);
+}
+/* setor de cadeiras: rampa com a textura dos assentos (8 m x 8 fileiras por repetição) */
+static void arq_cadeiras(const arq_t *a, float o0, float y0, float o1, float y1, int fileiras) {
+    float P[4][3];
+    arqp(a, -a->meio, o0, y0, P[0]); arqp(a, a->meio, o0, y0, P[1]);
+    arqp(a, a->meio, o1, y1, P[2]); arqp(a, -a->meio, o1, y1, P[3]);
+    float dl = sqrtf((o1 - o0) * (o1 - o0) + (y1 - y0) * (y1 - y0));
+    float n[3] = { -a->o[0] * (y1 - y0) / dl, (o1 - o0) / dl, -a->o[2] * (y1 - y0) / dl };
+    if(n[0] * (P[0][0] - cam_p[0]) + n[1] * (P[0][1] - cam_p[1]) + n[2] * (P[0][2] - cam_p[2]) >= 0) return;
+    float nf[3] = { -a->o[0], 0, -a->o[2] };
+    uint32_t c = cor_escala(0xFFFFFFFF, limitar(sombra_luz(nf) * 1.1f + 0.08f, 0, 1.2f));
+    float u0 = a->bf[2], u1 = u0 + a->meio * 2 / 8.0f, vmax = fileiras / 8.0f;
+    const float U[4] = { u0, u1, u1, u0 }, V[4] = { vmax, vmax, 0, 0 };
+    vvt_t t[4];
+    for(int v = 0; v < 4; v++) {
+        vv_t q; para_vista(P[v][0], P[v][1], P[v][2], 0, &q);
+        t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = U[v]; t[v].v = V[v]; t[v].c = c; t[v].o = 0;
+    }
+    pvr_prim(&hdr_assentos, sizeof(pvr_poly_hdr_t));
+    poligono_tex(t, 4);
+    pvr_prim(&hdr_mundo, sizeof(hdr_mundo));
+}
+/* barra fina entre dois pontos do perfil (treliça), em posição tt ao longo: 2 faces */
+static void arq_barra(const arq_t *a, float tt, float o0, float y0, float o1, float y1, float lg, uint32_t cor) {
+    float A[3], B[3];
+    arqp(a, tt, o0, y0, A); arqp(a, tt, o1, y1, B);
+    float P[4][3];
+    for(int e = 0; e < 3; e++) {                               /* face de baixo (vista da pista) */
+        P[0][e] = A[e] - a->t[e] * lg; P[1][e] = A[e] + a->t[e] * lg;
+        P[2][e] = B[e] + a->t[e] * lg; P[3][e] = B[e] - a->t[e] * lg;
+    }
+    float dl = sqrtf((o1 - o0) * (o1 - o0) + (y1 - y0) * (y1 - y0));
+    float nb[3] = { a->o[0] * (y1 - y0) / dl, -(o1 - o0) / dl, a->o[2] * (y1 - y0) / dl };
+    if(nb[1] > 0) { nb[0] = -nb[0]; nb[1] = -nb[1]; nb[2] = -nb[2]; }
+    vv_t q[4];
+    uint32_t c = cor_escala(cor, 0.80f * brilho + 0.15f);
+    for(int v = 0; v < 4; v++) para_vista(P[v][0], P[v][1], P[v][2], c, &q[v]);
+    poligono(q, 4);
+    for(int e = 0; e < 3; e++) {                               /* face de lado (alma da treliça) */
+        P[0][e] = A[e]; P[1][e] = B[e]; P[2][e] = B[e]; P[3][e] = A[e];
+    }
+    P[2][1] += lg * 1.6f; P[3][1] += lg * 1.6f;
+    uint32_t c2 = cor_escala(cor, 0.95f * brilho + 0.05f);
+    for(int v = 0; v < 4; v++) para_vista(P[v][0], P[v][1], P[v][2], c2, &q[v]);
+    poligono(q, 4);
+}
+static void desenhar_arq_principal(const arq_t *a) {
+    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_PORTA_VQ, 128, 1); assentos_ok = 1; }
+    float d2 = dist2_cam(a->f);
+    int longe = d2 > 170.0f * 170.0f, perto = d2 < 110.0f * 110.0f;
+    const uint32_t BRANCO = 0xFFE9ECEE, CINZA = 0xFFC4C8CC, VIDRO = 0xFF2C3E50, ESCURO = 0xFF3A3F46;
+    /* base de concreto (0..4,2 m) com faixa de janelas, e topo da mureta */
+    arq_faixa(a, 0, 0, 0, 4.2f, -1, 0, BRANCO);
+    if(!longe) {
+        float P[4][3];
+        arqp(a, -a->meio, -0.03f, 1.1f, P[0]); arqp(a, a->meio, -0.03f, 1.1f, P[1]);
+        arqp(a, a->meio, -0.03f, 2.5f, P[2]); arqp(a, -a->meio, -0.03f, 2.5f, P[3]);
+        float n[3] = { -a->o[0], 0, -a->o[2] };
+        arq_quad(P, n, ESCURO);
+        arq_faixa(a, 0, 4.2f, 0.35f, 4.2f, 0, 1, CINZA);
+    }
+    /* setor de baixo: 13 fileiras */
+    arq_cadeiras(a, 0.35f, 3.5f, 11.0f, 10.0f, 13);
+    /* camarotes: borda da laje, vidro (mais claro em cima: reflexo do céu) e laje do setor de cima */
+    arq_faixa(a, 11.0f, 10.0f, 11.0f, 10.5f, -1, 0, BRANCO);
+    {
+        float P[4][3];
+        arqp(a, -a->meio, 11.2f, 10.5f, P[0]); arqp(a, a->meio, 11.2f, 10.5f, P[1]);
+        arqp(a, a->meio, 11.2f, 13.0f, P[2]); arqp(a, -a->meio, 11.2f, 13.0f, P[3]);
+        float n[3] = { -a->o[0], 0, -a->o[2] };
+        if(n[0] * (P[0][0] - cam_p[0]) + n[2] * (P[0][2] - cam_p[2]) < 0) {
+            vv_t q[4];
+            uint32_t cb = cor_escala(VIDRO, 0.7f * brilho + 0.2f), ct = cor_escala(cor_mistura(VIDRO, cor_ceu, 0.45f), 0.8f * brilho + 0.2f);
+            for(int v = 0; v < 4; v++) para_vista(P[v][0], P[v][1], P[v][2], v < 2 ? cb : ct, &q[v]);
+            poligono(q, 4);
+            /* montantes do vidro a cada 3,5 m */
+            if(perto)
+                for(float tt = -a->meio + 1.75f; tt < a->meio; tt += 3.5f) {
+                    float M[4][3];
+                    arqp(a, tt - 0.08f, 11.15f, 10.5f, M[0]); arqp(a, tt + 0.08f, 11.15f, 10.5f, M[1]);
+                    arqp(a, tt + 0.08f, 11.15f, 13.0f, M[2]); arqp(a, tt - 0.08f, 11.15f, 13.0f, M[3]);
+                    arq_quad(M, n, CINZA);
+                }
+        }
+    }
+    arq_faixa(a, 10.6f, 13.0f, 10.6f, 13.7f, -1, 0, BRANCO);          /* testeira da laje */
+    arq_faixa(a, 11.2f, 13.0f, 10.6f, 13.0f, 0, -1, CINZA);           /* laje vista de baixo */
+    arq_faixa(a, 10.6f, 13.7f, 12.0f, 13.7f, 0, 1, CINZA);            /* piso na frente do setor de cima */
+    /* setor de cima: 9 fileiras */
+    arq_cadeiras(a, 12.0f, 13.9f, 20.0f, 19.5f, 9);
+    arq_faixa(a, 20.0f, 19.5f, 20.0f, 20.6f, -1, 0, BRANCO);          /* mureta do fundo */
+    /* FUNDOS ABERTOS (como as arquibancadas de verdade vistas de trás): mureta alta só no
+     * topo, a parte de BAIXO dos setores inclinados e pilares descendo até o terreno de trás */
+    float yb = a->bd[0];                                             /* pé dos fundos (terreno atrás, pode ser < 0) */
+    const uint32_t CONC = 0xFFB4B6B4;
+    arq_faixa(a, 20.6f, 18.6f, 20.6f, 22.6f, 1, 0, CINZA);            /* mureta/viga do fundo, no alto */
+    arq_faixa(a, 12.0f, 13.3f, 20.6f, 18.6f, 0.53f, -0.85f, CONC);    /* setor de cima visto por baixo */
+    arq_faixa(a, 12.0f, 10.0f, 12.0f, 13.3f, 1, 0, CINZA);            /* fundo dos camarotes */
+    arq_faixa(a, 0.0f, 3.1f, 11.0f, 9.7f, 0.51f, -0.86f, CONC);       /* setor de baixo visto por baixo */
+    arq_faixa(a, 0.0f, yb, 0.0f, 3.1f, 1, 0, CINZA);                  /* fundo da base (janelas ficam na frente) */
+    for(float tt = -a->meio + 3.5f; tt < a->meio; tt += 7.0f) {       /* pilares: atrás e no meio, até o chão */
+        float pc[3];
+        arqp(a, tt, 11.6f, (yb + 10.0f) * 0.5f, pc);
+        desenhar_caixa(pc, a->t, a->o, 0.35f, (10.0f - yb) * 0.5f, 0.35f, CONC, CONC);
+        arqp(a, tt, 20.95f, (yb + 25.8f) * 0.5f, pc);
+        desenhar_caixa(pc, a->t, a->o, 0.32f, (25.8f - yb) * 0.5f, 0.32f, 0xFFE2E6EA, 0xFFE2E6EA);
+    }
+    /* cobertura em balanço: face de baixo, testeira branca na ponta e em cima */
+    arq_faixa(a, 21.0f, 22.3f, 2.5f, 22.3f, 0, -1, 0xFFD6DADE);
+    arq_faixa(a, 2.5f, 22.3f, 2.5f, 23.2f, -1, 0, BRANCO);
+    arq_faixa(a, 2.5f, 23.2f, 21.0f, 23.2f, 0, 1, 0xFFB8BCC0);
+    /* paredes das pontas do conjunto (perfil simplificado) */
+    for(int sd = 0; sd < 2; sd++) {
+        if(a->viz & (sd ? 2 : 1)) continue;
+        float tt = sd ? a->meio : -a->meio;
+        float n[3] = { a->t[0] * (sd ? 1.0f : -1.0f), 0, a->t[2] * (sd ? 1.0f : -1.0f) };
+        float P[4][3];
+        arqp(a, tt, 0, yb, P[0]); arqp(a, tt, 0.8f, yb, P[1]); arqp(a, tt, 12.0f, 13.6f, P[2]); arqp(a, tt, 0, 4.2f, P[3]);
+        arq_quad(P, n, BRANCO);
+        arqp(a, tt, 11.0f, 9.7f, P[0]); arqp(a, tt, 20.6f, 18.6f, P[1]); arqp(a, tt, 20.6f, 20.6f, P[2]); arqp(a, tt, 12.0f, 13.9f, P[3]);
+        arq_quad(P, n, BRANCO);
+        arqp(a, tt, 2.5f, 22.3f, P[0]); arqp(a, tt, 21.0f, 22.3f, P[1]); arqp(a, tt, 21.0f, 23.2f, P[2]); arqp(a, tt, 2.5f, 23.2f, P[3]);
+        arq_quad(P, n, BRANCO);
+    }
+    if(longe) return;
+    /* TRELIÇAS da cobertura (a cada 7 m): banzo de baixo, banzo de cima subindo para trás,
+     * diagonais e o pilar atrás que segura tudo */
+    for(float tt = -a->meio + 3.5f; tt < a->meio; tt += 7.0f) {
+        arq_barra(a, tt, 20.8f, 22.3f, 2.6f, 22.25f, 0.12f, 0xFFF2F4F6);
+        arq_barra(a, tt, 20.8f, 25.6f, 2.6f, 23.2f, 0.12f, 0xFFF2F4F6);
+        if(perto) {
+            for(int k = 0; k < 4; k++) {
+                float o0 = 20.8f - k * 4.55f, o1 = o0 - 4.55f;
+                float y0 = 22.3f + (25.6f - 22.3f) * (o0 - 2.6f) / 18.2f + 0.9f * 0, y1 = 23.2f + (25.6f - 23.2f) * (o1 - 2.6f) / 18.2f;
+                arq_barra(a, tt, o0, 22.3f, o1, y1 > 23.2f ? y1 : 23.2f, 0.07f, 0xFFE4E8EC);
+                (void)y0;
+            }
+        }
+        (void)yb;
+    }
+    /* postes altos do alambrado na frente (sobre o muro da pista) */
+    if(perto)
+        for(float tt = -a->meio + 2.0f; tt < a->meio; tt += 4.0f) {
+            float pc[3];
+            arqp(a, tt, -2.4f, 3.4f, pc);
+            desenhar_caixa(pc, a->t, a->o, 0.06f, 2.4f, 0.06f, 0xFF9AA0A6, 0xFF9AA0A6);
+        }
+}
+/* ARQUIBANCADA COMPACTA (S do Senna e as do mapa): o mesmo estilo da principal num setor
+ * só, nas medidas de cada uma (fundo = prof, topo = h1): base branca com janelas,
+ * cadeiras azuis, mureta no topo, cobertura em balanço com treliças (se tiver teto),
+ * fundos abertos com pilares até o terreno de trás. */
+static void arq_compacta_preparar(arq_t *a) {
+    float P = a->prof;
+    float ymin = 0;
+    for(int e = -1; e <= 1; e++)
+        for(int od = 1; od <= 2; od++) {
+            float o = P * od * 0.5f, tt = e * a->meio;
+            float yy = terreno_em(a->f[0] + a->t[0] * tt + a->o[0] * o, a->f[2] + a->t[2] * tt + a->o[2] * o) - a->f[1];
+            if(yy < ymin) ymin = yy;
+        }
+    a->bd[7] = ymin - 0.5f;
+    a->bf[7] = fmodf((a->f[0] * 0.37f + a->f[2] * 0.61f) / 8.0f, 1.0f);
+    if(a->bf[7] < 0) a->bf[7] += 1.0f;
+    a->tipo = 3;
+}
+static void desenhar_arq_compacta(arq_t *a) {
+    if(a->tipo != 3) arq_compacta_preparar(a);
+    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_PORTA_VQ, 128, 1); assentos_ok = 1; }
+    float d2 = dist2_cam(a->f);
+    int longe = d2 > 170.0f * 170.0f, perto = d2 < 110.0f * 110.0f;
+    const uint32_t BRANCO = 0xFFE9ECEE, CINZA = 0xFFC4C8CC, CONC = 0xFFB4B6B4, ESCURO = 0xFF3A3F46;
+    float P = a->prof, H = a->h1, yb = a->bd[7];
+    float ot = P - 0.7f;                                         /* onde as cadeiras terminam */
+    /* base com faixa de janelas e mureta */
+    arq_faixa(a, 0, yb > 0 ? 0 : yb, 0, 2.6f, -1, 0, BRANCO);
+    if(!longe) {
+        float Q[4][3];
+        arqp(a, -a->meio, -0.03f, 0.8f, Q[0]); arqp(a, a->meio, -0.03f, 0.8f, Q[1]);
+        arqp(a, a->meio, -0.03f, 1.8f, Q[2]); arqp(a, -a->meio, -0.03f, 1.8f, Q[3]);
+        float n[3] = { -a->o[0], 0, -a->o[2] };
+        arq_quad(Q, n, ESCURO);
+        arq_faixa(a, 0, 2.6f, 0.3f, 2.6f, 0, 1, CINZA);
+    }
+    /* cadeiras (usa bf[7] como deslocamento da textura) */
+    {
+        float sv = a->bf[2];
+        a->bf[2] = a->bf[7];
+        int fil = (int)((ot - 0.3f) / 0.85f); if(fil < 3) fil = 3;
+        arq_cadeiras(a, 0.3f, 2.9f, ot, H, fil);
+        a->bf[2] = sv;
+    }
+    arq_faixa(a, ot, H, ot, H + 1.0f, -1, 0, BRANCO);                  /* mureta do topo */
+    arq_faixa(a, ot, H + 1.0f, P, H + 1.0f, 0, 1, CINZA);
+    /* fundos abertos: as cadeiras vistas por baixo e pilares até o terreno */
+    {
+        float dl = sqrtf((ot) * (ot) + (H - 2.6f) * (H - 2.6f));
+        arq_faixa(a, 0.0f, 2.3f, ot, H - 0.3f, (H - 2.6f) / dl, -ot / dl, CONC);
+        arq_faixa(a, P, H - 0.3f, P, H + 1.0f, 1, 0, CINZA);
+        for(float tt = -a->meio + 3.5f; tt < a->meio; tt += 7.0f) {
+            float pc[3];
+            float yt = H - 0.3f;
+            arqp(a, tt, ot + 0.3f, (yb + yt) * 0.5f, pc);
+            desenhar_caixa(pc, a->t, a->o, 0.3f, (yt - yb) * 0.5f, 0.3f, CONC, CONC);
+            if(!longe) {
+                float ym = 2.3f + (H - 2.6f) * 0.5f;
+                arqp(a, tt, ot * 0.5f, (yb + ym) * 0.5f, pc);
+                desenhar_caixa(pc, a->t, a->o, 0.28f, (ym - yb) * 0.5f, 0.28f, CONC, CONC);
+            }
+        }
+    }
+    /* pontas: perfil */
+    for(int sd = 0; sd < 2; sd++) {
+        if(a->viz & (sd ? 2 : 1)) continue;
+        float tt = sd ? a->meio : -a->meio;
+        float n[3] = { a->t[0] * (sd ? 1.0f : -1.0f), 0, a->t[2] * (sd ? 1.0f : -1.0f) };
+        float Q[4][3];
+        arqp(a, tt, 0, yb, Q[0]); arqp(a, tt, 0.9f, yb, Q[1]); arqp(a, tt, P, H + 1.0f, Q[2]); arqp(a, tt, 0, 2.6f, Q[3]);
+        arq_quad(Q, n, BRANCO);
+    }
+    if(!a->teto) return;
+    /* cobertura em balanço com treliças e pilar de trás */
+    float R = H + 3.6f, o0 = P * 0.22f, o1 = P + 0.3f;
+    arq_faixa(a, o1, R, o0, R, 0, -1, 0xFFD6DADE);
+    arq_faixa(a, o0, R, o0, R + 0.7f, -1, 0, BRANCO);
+    arq_faixa(a, o0, R + 0.7f, o1, R + 0.7f, 0, 1, 0xFFB8BCC0);
+    for(float tt = -a->meio + 3.5f; tt < a->meio; tt += 7.0f) {
+        float pc[3];
+        arqp(a, tt, o1 + 0.3f, (yb + R + 2.0f) * 0.5f, pc);
+        desenhar_caixa(pc, a->t, a->o, 0.26f, (R + 2.0f - yb) * 0.5f, 0.26f, 0xFFE2E6EA, 0xFFE2E6EA);
+        if(longe) continue;
+        arq_barra(a, tt, o1, R + 2.0f, o0, R + 0.7f, 0.1f, 0xFFF2F4F6);
+        if(perto) {
+            int nd = 3;
+            for(int k = 0; k < nd; k++) {
+                float oa = o1 - (o1 - o0) * k / nd, ob = o1 - (o1 - o0) * (k + 1) / nd;
+                float yb2 = R + 2.0f - 1.3f * (o1 - ob) / (o1 - o0);
+                arq_barra(a, tt, oa, R, ob, yb2, 0.06f, 0xFFE4E8EC);
+            }
+        }
+    }
+    for(int sd = 0; sd < 2; sd++) {                                    /* pontas da cobertura */
+        if(a->viz & (sd ? 2 : 1)) continue;
+        float tt = sd ? a->meio : -a->meio;
+        float n[3] = { a->t[0] * (sd ? 1.0f : -1.0f), 0, a->t[2] * (sd ? 1.0f : -1.0f) };
+        float Q[4][3];
+        arqp(a, tt, o0, R, Q[0]); arqp(a, tt, o1, R, Q[1]); arqp(a, tt, o1, R + 0.7f, Q[2]); arqp(a, tt, o0, R + 0.7f, Q[3]);
+        arq_quad(Q, n, BRANCO);
+    }
+}
+/* PASSARELA sobre a Reta Oposta: ponte de treliça branca (duas vigas Warren nas bordas do
+ * piso) em cima dos pilares; as barras ficam no plano da treliça, de frente para quem vem */
+static float passarela_s = -1;
+static void desenhar_passarela(void) {
+    if(passarela_s < 0) return;
+    float c[3];
+    ponto_pista(passarela_s, 0, c, 0, 0);
+    if(dist2_cam(c) > 450.0f * 450.0f) return;
+    int det = dist2_cam(c) < 220.0f * 220.0f;
+    uint32_t cb = cor_escala(0xFFF0F2F4, 0.78f * brilho + 0.18f);
+    const float L = 13.6f, Y0 = 7.0f + 1.0f, HT = 2.4f;               /* meia-largura, base da treliça (sobre o piso), altura */
+    for(int lado = 0; lado < 2; lado++) {
+        float ds = lado ? 1.3f : -1.3f;                              /* bordas do piso (2,6 m) */
+        float s = passarela_s + ds;
+        int np = 12;
+        float Pb[13][3], Pt[13][3];
+        for(int i = 0; i <= np; i++) {
+            float lat = -L + 2.0f * L * i / np;
+            ponto_pista(s, lat, Pb[i], 0, 0);
+            float g; { float tmp[3]; ponto_pista(passarela_s, lat, tmp, 0, 0); g = tmp[1]; }
+            (void)g;
+            Pb[i][1] = c[1] + Y0;
+            memcpy(Pt[i], Pb[i], 12); Pt[i][1] += HT;
+        }
+        vv_t q[4];
+        /* banzos de cima e de baixo (faixas de 0,2 m) */
+        for(int i = 0; i < np; i++) {
+            para_vista(Pt[i][0], Pt[i][1], Pt[i][2], cb, &q[0]); para_vista(Pt[i + 1][0], Pt[i + 1][1], Pt[i + 1][2], cb, &q[1]);
+            para_vista(Pt[i + 1][0], Pt[i + 1][1] - 0.22f, Pt[i + 1][2], cb, &q[2]); para_vista(Pt[i][0], Pt[i][1] - 0.22f, Pt[i][2], cb, &q[3]);
+            poligono(q, 4);
+            para_vista(Pb[i][0], Pb[i][1] + 0.18f, Pb[i][2], cb, &q[0]); para_vista(Pb[i + 1][0], Pb[i + 1][1] + 0.18f, Pb[i + 1][2], cb, &q[1]);
+            para_vista(Pb[i + 1][0], Pb[i + 1][1], Pb[i + 1][2], cb, &q[2]); para_vista(Pb[i][0], Pb[i][1], Pb[i][2], cb, &q[3]);
+            poligono(q, 4);
+        }
+        if(!det) continue;
+        /* montantes e diagonais (Warren: alternando o sentido) */
+        for(int i = 0; i <= np; i++) {
+            float dx = (Pb[1][0] - Pb[0][0]) * 0.06f, dz = (Pb[1][2] - Pb[0][2]) * 0.06f;
+            para_vista(Pb[i][0] - dx, Pb[i][1], Pb[i][2] - dz, cb, &q[0]); para_vista(Pb[i][0] + dx, Pb[i][1], Pb[i][2] + dz, cb, &q[1]);
+            para_vista(Pt[i][0] + dx, Pt[i][1], Pt[i][2] + dz, cb, &q[2]); para_vista(Pt[i][0] - dx, Pt[i][1], Pt[i][2] - dz, cb, &q[3]);
+            poligono(q, 4);
+            if(i == np) break;
+            const float *A = (i & 1) ? Pt[i] : Pb[i], *B = (i & 1) ? Pb[i + 1] : Pt[i + 1];
+            para_vista(A[0] - dx, A[1], A[2] - dz, cb, &q[0]); para_vista(A[0] + dx, A[1], A[2] + dz, cb, &q[1]);
+            para_vista(B[0] + dx, B[1], B[2] + dz, cb, &q[2]); para_vista(B[0] - dx, B[1], B[2] - dz, cb, &q[3]);
+            poligono(q, 4);
+        }
+    }
+    /* cobertura leve (telhado curvo simplificado: duas águas) por cima da treliça */
+    {
+        float A[3], B[3], C2[3], D[3];
+        ponto_pista(passarela_s - 1.45f, -L, A, 0, 0); ponto_pista(passarela_s + 1.45f, -L, B, 0, 0);
+        ponto_pista(passarela_s + 1.45f, L, C2, 0, 0); ponto_pista(passarela_s - 1.45f, L, D, 0, 0);
+        float yt = c[1] + Y0 + HT + 0.05f;
+        vv_t q[4];
+        uint32_t ct = cor_escala(0xFFD0D6DC, 0.7f * brilho + 0.2f);
+        para_vista(A[0], yt, A[2], ct, &q[0]); para_vista(B[0], yt, B[2], ct, &q[1]);
+        para_vista(C2[0], yt, C2[2], ct, &q[2]); para_vista(D[0], yt, D[2], ct, &q[3]);
+        poligono(q, 4);
+    }
+}
+
+/* PRÉDIO DOS BOXES (estilo Interlagos): concreto bege, portas de enrolar cinza entre
+ * pilares, placa azul com o número de cada garagem, marquise em balanço com vigas
+ * aparentes e luminárias, andar das equipes com faixa branca + vidraça escura com
+ * montantes, faixa de chapa ondulada azul com aparelhos de ar-condicionado e a
+ * torre de alvenaria com escada externa na ponta. Blocos de 20 m (2 garagens),
+ * emendados pela corda como a arquibancada. Usa o mesmo arq_t (o = para fora da pista). */
+static inline int na_campo(const float p[3], float raio);
+#define MAX_PITB 20
+static arq_t pitb[MAX_PITB];
+static int n_pitb, pitb_g0[MAX_PITB];          /* número da 1ª garagem do bloco */
+static pvr_poly_hdr_t hdr_porta, hdr_chapa;
+static int box_tex_ok;
+static void montar_predio_boxes(float s_ini, float s_fim, float lat) {
+    n_pitb = 0;
+    int g = 1;
+    for(float s0 = s_ini; s0 + 1.0f < s_fim && n_pitb < MAX_PITB; s0 += 20.0f, g += 2) {
+        arq_t *a = &pitb[n_pitb];
+        memset(a, 0, sizeof(*a));
+        float A[3], B[3], C[3];
+        ponto_pista(fmodf(s0 + COMPR, COMPR), lat, A, 0, 0);
+        ponto_pista(fmodf(s0 + 20.0f + COMPR, COMPR), lat, B, 0, 0);
+        ponto_pista(fmodf(s0 + 10.0f + COMPR, COMPR), lat - 1.0f, C, 0, 0);       /* um metro mais para fora */
+        float tx = B[0] - A[0], tz = B[2] - A[2], l = sqrtf(tx * tx + tz * tz);
+        tx /= l; tz /= l;
+        float ox = -tz, oz = tx;
+        float mx = (A[0] + B[0]) * 0.5f, mz = (A[2] + B[2]) * 0.5f;
+        if(ox * (C[0] - mx) + oz * (C[2] - mz) < 0) { ox = -ox; oz = -oz; }
+        a->t[0] = tx; a->t[2] = tz; a->o[0] = ox; a->o[2] = oz;
+        a->f[0] = mx; a->f[2] = mz; a->f[1] = (A[1] + B[1]) * 0.5f;
+        a->meio = l * 0.5f + 0.03f;
+        a->prof = 14.0f; a->h1 = 11.8f;
+        a->viz = 3;
+        {   /* pé dos fundos no terreno de trás (pode descer) */
+            float ymin = 0;
+            for(int e = -1; e <= 1; e++)
+                for(int od = 0; od < 3; od++) {
+                    float o = 2.0f + od * 6.0f, tt = e * a->meio;
+                    float yy = terreno_em(a->f[0] + a->t[0] * tt + a->o[0] * o, a->f[2] + a->t[2] * tt + a->o[2] * o) - a->f[1];
+                    if(yy < ymin) ymin = yy;
+                }
+            a->bd[0] = ymin - 0.6f;
+        }
+        a->bf[3] = n_pitb * 20.0f / 12.0f;                     /* janelas dos fundos emendadas entre blocos */
+        pitb_g0[n_pitb] = g;
+        n_pitb++;
+    }
+    if(n_pitb) { pitb[0].viz &= ~1; pitb[n_pitb - 1].viz &= ~2; }
+}
+/* textura num quadrilátero do bloco (u ao longo, v para baixo) */
+static void box_tex(const arq_t *a, pvr_poly_hdr_t *h, float tt0, float tt1, float o, float y0, float y1,
+                    float u0, float u1, uint32_t cor) {
+    float P[4][3];
+    arqp(a, tt0, o, y0, P[0]); arqp(a, tt1, o, y0, P[1]); arqp(a, tt1, o, y1, P[2]); arqp(a, tt0, o, y1, P[3]);
+    float n[3] = { -a->o[0], 0, -a->o[2] };
+    if(n[0] * (P[0][0] - cam_p[0]) + n[2] * (P[0][2] - cam_p[2]) >= 0) return;
+    uint32_t c = cor_escala(cor, limitar(0.30f + 0.80f * sombra_luz(n), 0, 1.05f));
+    const float U[4] = { u0, u1, u1, u0 }, V[4] = { 1, 1, 0, 0 };
+    vvt_t t[4];
+    for(int v = 0; v < 4; v++) {
+        vv_t q; para_vista(P[v][0], P[v][1], P[v][2], 0, &q);
+        t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = U[v]; t[v].v = V[v] * (y1 - y0) / 4.4f; t[v].c = c; t[v].o = 0;
+    }
+    pvr_prim(h, sizeof(pvr_poly_hdr_t));
+    poligono_tex(t, 4);
+    pvr_prim(&hdr_mundo, sizeof(hdr_mundo));
+}
+/* faixa de frente entre tt0 e tt1 (pedaço do bloco) */
+static void box_frente(const arq_t *a, float tt0, float tt1, float o, float y0, float y1, uint32_t cor) {
+    float P[4][3];
+    arqp(a, tt0, o, y0, P[0]); arqp(a, tt1, o, y0, P[1]); arqp(a, tt1, o, y1, P[2]); arqp(a, tt0, o, y1, P[3]);
+    float n[3] = { -a->o[0], 0, -a->o[2] };
+    arq_quad(P, n, cor);
+}
+static void desenhar_predio_box(const arq_t *a, int g0) {
+    if(!box_tex_ok) {
+        hdr_vq_mip(&hdr_porta, TEXB_PORTA_VQ, TEXB_CHAPA_VQ, 64, 1);
+        hdr_vq_mip(&hdr_chapa, TEXB_CHAPA_VQ, TEXB_FIM_VQ, 32, 1);
+        box_tex_ok = 1;
+    }
+    float d2 = dist2_cam(a->f);
+    int longe = d2 > 160.0f * 160.0f, perto = d2 < 90.0f * 90.0f;
+    const uint32_t BEGE = 0xFFD8D0B4, BEGE2 = 0xFFC4BC9E, BRANCO = 0xFFEEF0F0, CINZA = 0xFF9AA0A6, VIDRO = 0xFF25313D, AZUL = 0xFF1E5AAE;
+    float M = a->meio;
+    /* --- térreo: pilares e portas de enrolar (2 garagens de 10 m) --- */
+    for(int gi = 0; gi < 2; gi++) {
+        float c0 = -M + gi * M, c1 = c0 + M;                   /* garagem gi ocupa [c0, c1] */
+        if(longe) { box_frente(a, c0, c1, 0.4f, 0, 4.4f, 0xFFA8ACAE); continue; }
+        box_tex(a, &hdr_porta, c0 + 0.45f, c1 - 0.45f, 0.4f, 0.0f, 4.4f, 0, 1, 0xFFFFFFFF);
+    }
+    box_frente(a, -M, M, 0.4f, 4.4f, 4.65f, BEGE2);                   /* verga em cima das portas */
+    for(int k = 0; k <= 2; k++) {                                      /* pilares */
+        float tt = -M + k * M;
+        if(k == 2 && (a->viz & 2)) continue;                          /* o próximo bloco desenha o dele */
+        float pc[3];
+        arqp(a, tt, 0.25f, 2.33f, pc);
+        desenhar_caixa(pc, a->t, a->o, 0.45f, 2.33f, 0.35f, BEGE, BEGE);
+    }
+    /* --- marquise em balanço sobre o pit lane --- */
+    arq_faixa(a, -2.6f, 4.65f, -2.6f, 5.2f, -1, 0, BEGE);             /* testeira */
+    arq_faixa(a, 0.4f, 4.65f, -2.6f, 4.65f, 0, -1, BEGE2);            /* laje vista de baixo */
+    arq_faixa(a, -2.6f, 5.2f, 0.8f, 5.2f, 0, 1, 0xFFC8C4B0);          /* piso da sacada */
+    if(perto) {
+        for(float tt = -M + 0.6f; tt < M; tt += 1.25f)                 /* vigas aparentes */
+            arq_barra(a, tt, -2.5f, 4.42f, 0.4f, 4.42f, 0.09f, BEGE2);
+        for(float tt = -M + 2.5f; tt < M; tt += 5.0f) {                /* luminárias penduradas */
+            float lc[3];
+            arqp(a, tt, -0.9f, 4.05f, lc);
+            desenhar_caixa(lc, a->t, a->o, 0.32f, 0.12f, 0.32f, 0xFFF4F4F0, 0xFFFFFFFF);
+        }
+        /* guarda-corpo da sacada: corrimão + montantes */
+        arq_faixa(a, -2.5f, 6.15f, -2.5f, 6.25f, -1, 0, BRANCO);
+        for(float tt = -M + 1.0f; tt < M; tt += 2.5f) {
+            float pc[3];
+            arqp(a, tt, -2.5f, 5.7f, pc);
+            desenhar_caixa(pc, a->t, a->o, 0.04f, 0.5f, 0.04f, BRANCO, BRANCO);
+        }
+        /* placas azuis com o número da garagem (o número é pintado na lista translúcida) */
+        for(int gi = 0; gi < 2; gi++) {
+            float tc = -M + gi * M + M * 0.28f;
+            box_frente(a, tc - 0.75f, tc + 0.75f, 0.1f, 2.9f, 4.4f, AZUL);
+        }
+    }
+    /* --- andar das equipes: faixa branca, vidraça com montantes --- */
+    box_frente(a, -M, M, 0.8f, 5.2f, 5.95f, BRANCO);
+    {
+        float P[4][3];
+        arqp(a, -M, 0.8f, 5.95f, P[0]); arqp(a, M, 0.8f, 5.95f, P[1]); arqp(a, M, 0.8f, 8.8f, P[2]); arqp(a, -M, 0.8f, 8.8f, P[3]);
+        float n[3] = { -a->o[0], 0, -a->o[2] };
+        if(n[0] * (P[0][0] - cam_p[0]) + n[2] * (P[0][2] - cam_p[2]) < 0) {
+            vv_t q[4];
+            uint32_t cb = cor_escala(VIDRO, 0.7f * brilho + 0.2f), ct = cor_escala(cor_mistura(VIDRO, cor_ceu, 0.35f), 0.8f * brilho + 0.2f);
+            for(int v = 0; v < 4; v++) para_vista(P[v][0], P[v][1], P[v][2], v < 2 ? cb : ct, &q[v]);
+            poligono(q, 4);
+            if(!longe)
+                for(float tt = -M + 0.8f; tt < M; tt += 1.6f) box_frente(a, tt - 0.06f, tt + 0.06f, 0.75f, 5.95f, 8.8f, CINZA);
+            if(!longe) box_frente(a, -M, M, 0.75f, 7.35f, 7.45f, CINZA);   /* travessa */
+        }
+    }
+    /* --- faixa de chapa ondulada azul, borda branca e laje --- */
+    if(longe) box_frente(a, -M, M, 0.6f, 8.8f, 11.3f, 0xFF8496C0);
+    else box_tex(a, &hdr_chapa, -M, M, 0.6f, 8.8f, 11.3f, a->bf[2], a->bf[2] + M, 0xFFFFFFFF);
+    arq_faixa(a, 0.6f, 8.8f, 0.8f, 8.8f, 0, -1, CINZA);
+    box_frente(a, -M, M, 0.5f, 11.3f, 11.8f, BRANCO);
+    arq_faixa(a, 0.5f, 11.8f, 14.0f, 11.8f, 0, 1, 0xFFA8A49A);         /* teto */
+    {   /* FUNDOS (lado do paddock/Laranjinha, mais baixo que a pista): concreto aparente até um
+         * andar abaixo da pista e um talude de grama até o terreno (antes ficava "flutuando") */
+        float yb = a->bd[0] > -4.0f ? a->bd[0] : -4.0f, P[4][3];     /* no máximo um andar abaixo da pista */
+        arqp(a, -M, 14.0f, yb, P[0]); arqp(a, M, 14.0f, yb, P[1]); arqp(a, M, 14.0f, 11.8f, P[2]); arqp(a, -M, 14.0f, 11.8f, P[3]);
+        float n[3] = { a->o[0], 0, a->o[2] };
+        if(n[0] * (P[0][0] - cam_p[0]) + n[2] * (P[0][2] - cam_p[2]) < 0) {
+            uint32_t c = cor_escala(BEGE2, limitar(0.30f + 0.80f * sombra_luz(n), 0, 1.05f)), ce = cor_escala(c, 0.72f);
+            float u0 = a->bf[3] * 3.0f, u1 = u0 + 2 * M / 4.0f, v0 = (11.8f - yb) / 2.0f;   /* placas de concreto de 4 x 2 m */
+            const float U[4] = { u0, u1, u1, u0 }, V[4] = { v0, v0, 0, 0 };
+            vvt_t t[4];
+            for(int v = 0; v < 4; v++) {
+                vv_t q; para_vista(P[v][0], P[v][1], P[v][2], 0, &q);
+                t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = U[v]; t[v].v = V[v]; t[v].c = v < 2 ? ce : c; t[v].o = 0;
+            }
+            pvr_prim(&hdr_concreto, sizeof(pvr_poly_hdr_t));
+            poligono_tex(t, 4);
+            pvr_prim(&hdr_mundo, sizeof(hdr_mundo));
+        }
+        /* TALUDE de grama do pé do prédio até o terreno de baixo (o paddock fica num nível
+         * mais alto que o Laranjinha): ~35 graus, com as laterais fechadas nas pontas */
+        if(a->bd[0] < yb - 0.5f) {
+            float yt = a->bd[0] - 1.5f, dd = (yb - yt) * 1.45f;
+            float Q[4][3];
+            arqp(a, -M, 14.0f, yb, Q[0]); arqp(a, M, 14.0f, yb, Q[1]); arqp(a, M, 14.0f + dd, yt, Q[2]); arqp(a, -M, 14.0f + dd, yt, Q[3]);
+            float nt[3] = { a->o[0] * 0.57f, 0.82f, a->o[2] * 0.57f };
+            uint32_t cg = cor_escala(0xFF5E9A3E, limitar(0.35f + 0.75f * sombra_luz(nt), 0, 1.05f));
+            vvt_t t[4];
+            for(int v = 0; v < 4; v++) {
+                vv_t q; para_vista(Q[v][0], Q[v][1], Q[v][2], 0, &q);
+                t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = Q[v][0] * 0.125f; t[v].v = Q[v][2] * 0.125f; t[v].c = cg; t[v].o = 0;
+            }
+            pvr_prim(&hdr_grama, sizeof(pvr_poly_hdr_t));
+            poligono_tex(t, 4);
+            for(int sd = 0; sd < 2; sd++) {                           /* pontas do talude */
+                if(a->viz & (sd ? 2 : 1)) continue;
+                float tt = sd ? M : -M;
+                arqp(a, tt, 14.0f, yb, Q[0]); arqp(a, tt, 14.0f + dd, yt, Q[1]); arqp(a, tt, 14.0f, yt, Q[2]);
+                for(int v = 0; v < 3; v++) {
+                    vv_t q; para_vista(Q[v][0], Q[v][1], Q[v][2], 0, &q);
+                    t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = Q[v][0] * 0.125f; t[v].v = Q[v][2] * 0.125f; t[v].c = cor_escala(cg, 0.8f); t[v].o = 0;
+                }
+                poligono_tex(t, 3);
+            }
+            pvr_prim(&hdr_mundo, sizeof(hdr_mundo));
+        }
+    }
+    if(perto)                                                          /* aparelhos de ar-condicionado em suportes */
+        for(float tt = -M + 1.5f; tt < M; tt += 3.0f) {
+            float ac[3];
+            arqp(a, tt, 0.05f, 9.35f, ac);
+            desenhar_caixa(ac, a->t, a->o, 0.45f, 0.32f, 0.38f, 0xFFE4E6E8, 0xFFD4D6D8);
+        }
+    /* pontas do conjunto: parede bege no perfil */
+    for(int sd = 0; sd < 2; sd++) {
+        if(a->viz & (sd ? 2 : 1)) continue;
+        float tt = sd ? M : -M;
+        float n[3] = { a->t[0] * (sd ? 1.0f : -1.0f), 0, a->t[2] * (sd ? 1.0f : -1.0f) };
+        float P[4][3];
+        float yp = a->bd[0] > -4.0f ? a->bd[0] : -4.0f;
+        arqp(a, tt, 0.4f, 0, P[0]); arqp(a, tt, 14.0f, yp, P[1]); arqp(a, tt, 14.0f, 11.8f, P[2]); arqp(a, tt, 0.4f, 11.8f, P[3]);
+        arq_quad(P, n, BEGE);
+    }
+    (void)g0;
+}
+/* TORRE DE ALVENARIA com escada externa preta na ponta do prédio (lado da entrada do pit) */
+static void desenhar_torre_box(const arq_t *a) {
+    if(dist2_cam(a->f) > 300.0f * 300.0f) return;
+    const uint32_t BEGE = 0xFFD8D0B4, PRETO = 0xFF26282C;
+    float M = a->meio;
+    float tc = -M - 3.5f;                                       /* antes do 1º bloco */
+    float c[3];
+    arqp(a, tc, 3.0f, 6.9f, c);
+    desenhar_caixa(c, a->t, a->o, 3.5f, 6.9f, 3.4f, BEGE, 0xFFB8B09A);
+    /* janela e escada: patamar + dois lances diagonais encostados na torre (face da pista) */
+    float P[4][3];
+    float n[3] = { -a->o[0], 0, -a->o[2] };
+    arqp(a, tc - 1.4f, -0.45f, 9.5f, P[0]); arqp(a, tc + 1.4f, -0.45f, 9.5f, P[1]);
+    arqp(a, tc + 1.4f, -0.45f, 11.6f, P[2]); arqp(a, tc - 1.4f, -0.45f, 11.6f, P[3]);
+    arq_quad(P, n, 0xFF2C3844);
+    if(dist2_cam(a->f) < 120.0f * 120.0f) {
+        float pl[3];
+        arqp(a, tc + 1.0f, -1.3f, 5.6f, pl);
+        desenhar_caixa(pl, a->t, a->o, 2.2f, 0.08f, 0.9f, PRETO, PRETO);       /* patamar */
+        {   /* lance de escada subindo ao longo da fachada: degraus (de baixo) e banzo lateral */
+            float Q[4][3];
+            arqp(a, tc - 4.2f, -0.9f, 0.0f, Q[0]); arqp(a, tc - 4.2f, -1.8f, 0.0f, Q[1]);
+            arqp(a, tc - 0.6f, -1.8f, 5.6f, Q[2]); arqp(a, tc - 0.6f, -0.9f, 5.6f, Q[3]);
+            vv_t q[4];
+            uint32_t cp = cor_escala(PRETO, 0.9f);
+            for(int v = 0; v < 4; v++) para_vista(Q[v][0], Q[v][1], Q[v][2], cp, &q[v]);
+            poligono(q, 4);
+            arqp(a, tc - 4.2f, -1.8f, 0.0f, Q[0]); arqp(a, tc - 0.6f, -1.8f, 5.6f, Q[1]);
+            arqp(a, tc - 0.6f, -1.8f, 6.5f, Q[2]); arqp(a, tc - 4.2f, -1.8f, 0.9f, Q[3]);
+            for(int v = 0; v < 4; v++) para_vista(Q[v][0], Q[v][1], Q[v][2], PRETO, &q[v]);
+            poligono(q, 4);
+        }
+        for(int k = 0; k < 3; k++) {                                           /* pilares finos */
+            float pc[3];
+            arqp(a, tc - 1.0f + k * 2.0f, -2.1f, 2.8f, pc);
+            desenhar_caixa(pc, a->t, a->o, 0.06f, 2.8f, 0.06f, PRETO, PRETO);
+        }
+        arq_faixa(a, -2.1f, 6.5f, -2.1f, 6.6f, -1, 0, PRETO);                 /* corrimão */
+    }
+}
+static void desenhar_predios_boxes(void) {
+    for(int i = 0; i < n_pitb; i++) {
+        arq_t *a = &pitb[i];
+        float c[3] = { a->f[0] + a->o[0] * 7.0f, a->f[1], a->f[2] + a->o[2] * 7.0f };
+        if(dist2_cam(c) > (dist_visao + 60) * (dist_visao + 60) || !na_campo(c, a->meio + 16.0f)) continue;
+        desenhar_predio_box(a, pitb_g0[i]);
+    }
+    if(n_pitb) desenhar_torre_box(&pitb[0]);
+}
+
+/* TORRE de transmissão treliçada atrás da arquibancada (marco da reta, como a das fotos) */
+static float torre_p[3];
+static int torre_ok;
+static void desenhar_torre(void) {
+    if(!torre_ok || dist2_cam(torre_p) > 900.0f * 900.0f) return;
+    const float H = 62.0f, B0 = 4.2f, B1 = 0.7f;
+    vv_t pe[4], to[4];
+    static const float SX[4] = { -1, 1, 1, -1 }, SZ[4] = { -1, -1, 1, 1 };
+    uint32_t c = cor_escala(0xFFB8BCC2, 0.75f * brilho + 0.2f);
+    for(int k = 0; k < 4; k++) {
+        para_vista(torre_p[0] + SX[k] * B0, torre_p[1], torre_p[2] + SZ[k] * B0, c, &pe[k]);
+        para_vista(torre_p[0] + SX[k] * B1, torre_p[1] + H, torre_p[2] + SZ[k] * B1, c, &to[k]);
+    }
+    /* 4 pernas como faixas finas + travessas horizontais e em X a cada 6 m */
+    for(int k = 0; k < 4; k++) {
+        float dx = -SZ[k] * 0.22f, dz = SX[k] * 0.22f;     /* largura da perna (de lado) */
+        vv_t q[4];
+        para_vista(torre_p[0] + SX[k] * B0 - dx, torre_p[1], torre_p[2] + SZ[k] * B0 - dz, c, &q[0]);
+        para_vista(torre_p[0] + SX[k] * B0 + dx, torre_p[1], torre_p[2] + SZ[k] * B0 + dz, c, &q[1]);
+        para_vista(torre_p[0] + SX[k] * B1 + dx * 0.4f, torre_p[1] + H, torre_p[2] + SZ[k] * B1 + dz * 0.4f, c, &q[2]);
+        para_vista(torre_p[0] + SX[k] * B1 - dx * 0.4f, torre_p[1] + H, torre_p[2] + SZ[k] * B1 - dz * 0.4f, c, &q[3]);
+        poligono(q, 4);
+    }
+    int lev = dist2_cam(torre_p) < 400.0f * 400.0f ? 10 : 5;
+    for(int i = 1; i <= lev; i++) {
+        float h0 = H * (i - 1) / lev, h1 = H * i / lev;
+        float b0 = B0 + (B1 - B0) * h0 / H, b1 = B0 + (B1 - B0) * h1 / H;
+        for(int k = 0; k < 4; k++) {
+            int m = (k + 1) & 3;
+            float A[3] = { torre_p[0] + SX[k] * b1, torre_p[1] + h1, torre_p[2] + SZ[k] * b1 };
+            float Bp[3] = { torre_p[0] + SX[m] * b1, torre_p[1] + h1, torre_p[2] + SZ[m] * b1 };
+            float C0[3] = { torre_p[0] + SX[k] * b0, torre_p[1] + h0, torre_p[2] + SZ[k] * b0 };
+            vv_t q[4];
+            /* travessa horizontal (faixa de 0,25 m de altura) */
+            para_vista(A[0], A[1], A[2], c, &q[0]); para_vista(Bp[0], Bp[1], Bp[2], c, &q[1]);
+            para_vista(Bp[0], Bp[1] - 0.25f, Bp[2], c, &q[2]); para_vista(A[0], A[1] - 0.25f, A[2], c, &q[3]);
+            poligono(q, 4);
+            /* diagonal */
+            para_vista(C0[0], C0[1], C0[2], c, &q[0]); para_vista(C0[0], C0[1] + 0.3f, C0[2], c, &q[1]);
+            para_vista(Bp[0], Bp[1], Bp[2], c, &q[2]); para_vista(Bp[0], Bp[1] - 0.3f, Bp[2], c, &q[3]);
+            poligono(q, 4);
+        }
+    }
+    (void)pe; (void)to;
+    /* antenas no topo */
+    float ac[3] = { torre_p[0], torre_p[1] + H + 3.0f, torre_p[2] };
+    float R1[3] = { 1, 0, 0 }, F1[3] = { 0, 0, 1 };
+    desenhar_caixa(ac, R1, F1, 0.25f, 3.0f, 0.25f, 0xFFD0D4D8, 0xFFD0D4D8);
+}
+
 /* chão da faixa de grama EXATAMENTE como é desenhado (interpolado entre fatias) */
 static float chao_preciso(float s, float lat) {
     s = fmodf(s + COMPR, COMPR);
@@ -3692,6 +4526,10 @@ static void montar_marcos(void) {
      * pit): pilares entre elas, fundo na cor da equipe, pneus empilhados e
      * carrinho de ferramentas dentro; em cima, o andar das equipes com
      * vidraça (janelas) e marquise. Corpo do prédio atrás. */
+#ifndef BOX_ANTIGO
+    montar_predio_boxes(4040.0f, COMPR + 40.0f, -23.0f);        /* prédio novo (estilo Interlagos), desenhado à parte */
+    if(0)
+#endif
     {
         static const uint32_t EQUIPE[8] = { 0xFFB8BCC2, 0xFFD0141C, 0xFFF5D010, 0xFFD01E28, 0xFF3C8CDC,
                                             0xFF1E3CA8, 0xFF1A2450, 0xFFF2F3F4 };
@@ -3734,6 +4572,9 @@ static void montar_marcos(void) {
     }
     checar_perna = 1;
     /* PÓDIO na frente do prédio dos boxes: 3 degraus e painel atrás */
+#ifndef BOX_ANTIGO
+    if(0)                     /* ficaria dentro do prédio novo (garagens fechadas) */
+#endif
     {
         float sp0 = COMPR + 22.0f;
         caixa_na_pista(sp0, -27.5f, 2.0f, 1.6f, 1.05f, 3.8f, 0xFFF4F4F4, 0xFFE8B020);
@@ -3835,18 +4676,102 @@ static void montar_marcos(void) {
     static const uint32_t TORCIDA[4] = { 0xFF2E9A48, 0xFFF0C820, 0xFF2D5FB0, 0xFFEDEDED };
     for(float s = 3990.0f; s < COMPR - 10.0f; s += 28.0f) {
         int i = (int)(s / 28.0f);
+#ifdef ARQ_ANTIGA
         arquibancada(s, 27.0f, 28.0f, 11.0f, 7.5f, TORCIDA[i & 3], 1);
+#else
+        /* ARQUIBANCADA PRINCIPAL (estilo Interlagos): 20,6 m de fundo, cobertura a 23 m */
+        arquibancada(s, 27.0f, 28.0f, 20.6f, 19.5f, 0xFFE9ECEE, 1);
+        arq_t *a = &arqs[n_arqs - 1];
+        a->tipo = 2; a->h0 = 4.2f; a->nb = 0;                    /* faixas penduradas na mureta (4,2 m); sem mastros */
+        a->bf[2] = fmodf((s - 14.0f) / 8.0f, 1.0f);              /* cadeiras emendadas entre blocos */
+        (void)i;
+#endif
     }
+#ifndef ARQ_ANTIGA
+    {   /* EMENDA: cada bloco vira a CORDA entre a frente do seu início e a do fim (a reta tem
+         * curvas suaves; com o comprimento fixo sobravam vãos e paredes laterais entre blocos) */
+        int ini = -1;
+        for(int q = 0; q < n_arqs; q++) if(arqs[q].tipo == 2) { ini = q; break; }
+        if(ini >= 0)
+            for(int q = ini; q < n_arqs && arqs[q].tipo == 2; q++) {
+                arq_t *a = &arqs[q];
+                float s0 = 3990.0f + (q - ini) * 28.0f - 14.0f, s1 = s0 + 28.0f;
+                if(s1 > COMPR - 1.0f) s1 = COMPR - 1.0f;
+                float A[3], B[3];
+                ponto_pista(s0, 27.0f, A, 0, 0); ponto_pista(s1, 27.0f, B, 0, 0);
+                float tx = B[0] - A[0], tz = B[2] - A[2], l = sqrtf(tx * tx + tz * tz);
+                tx /= l; tz /= l;
+                float ox = -tz, oz = tx;
+                if(ox * a->o[0] + oz * a->o[2] < 0) { ox = -ox; oz = -oz; }
+                a->t[0] = tx; a->t[2] = tz; a->o[0] = ox; a->o[2] = oz;
+                a->f[0] = (A[0] + B[0]) * 0.5f; a->f[2] = (A[2] + B[2]) * 0.5f;
+                a->meio = l * 0.5f + 0.05f;
+                a->viz = 3;
+                /* pé dos fundos: o terreno atrás da arquibancada desce (visto do Laranjinha a parede
+                 * de trás "flutuava"); guarda a menor altura sob o fundo, relativa à frente */
+                {
+                    float ymin = 0;
+                    for(int e = -1; e <= 1; e++)
+                        for(int od = 0; od < 3; od++) {
+                            float o = 8.0f + od * 6.5f, tt = e * a->meio;
+                            float x = a->f[0] + a->t[0] * tt + a->o[0] * o, z = a->f[2] + a->t[2] * tt + a->o[2] * o;
+                            float yy = terreno_em(x, z) - a->f[1];
+                            if(yy < ymin) ymin = yy;
+                        }
+                    a->bd[0] = ymin - 0.8f;
+                }
+                if(q == ini) a->viz &= ~1;
+                if(q + 1 >= n_arqs || arqs[q + 1].tipo != 2) a->viz &= ~2;
+            }
+    }
+    {   /* torre de transmissão treliçada atrás da arquibancada */
+        float fp[3];
+        ponto_pista(4150.0f, 78.0f, torre_p, fp, 0);
+        torre_p[1] = chao_em(4150.0f, 78.0f, torre_p);
+        torre_ok = 1;
+    }
+#endif
     /* arquibancada no S do Senna (lado de fora da primeira curva) */
-    for(float s = 380.0f; s < 470.0f; s += 15.0f)
-        arquibancada(s, 32.0f, 15.0f, 9.0f, 6.0f, TORCIDA[((int)s / 15) & 3], 0);
+    {
+        int q0 = n_arqs;
+        for(float s = 380.0f; s < 470.0f; s += 15.0f)
+            arquibancada(s, 32.0f, 15.0f, 9.0f, 6.0f, TORCIDA[((int)s / 15) & 3], 0);
+#ifndef ARQ_ANTIGA
+        /* emenda pela corda (a arquibancada fica por fora da curva: com 15 m fixos sobravam vãos) */
+        for(int q = q0; q < n_arqs; q++) {
+            arq_t *a = &arqs[q];
+            float s0 = 380.0f + (q - q0) * 15.0f - 7.5f, A[3], B[3];
+            ponto_pista(s0, 32.0f, A, 0, 0); ponto_pista(s0 + 15.0f, 32.0f, B, 0, 0);
+            float tx = B[0] - A[0], tz = B[2] - A[2], l = sqrtf(tx * tx + tz * tz);
+            tx /= l; tz /= l;
+            float ox = -tz, oz = tx;
+            if(ox * a->o[0] + oz * a->o[2] < 0) { ox = -ox; oz = -oz; }
+            a->t[0] = tx; a->t[2] = tz; a->o[0] = ox; a->o[2] = oz;
+            a->f[0] = (A[0] + B[0]) * 0.5f; a->f[2] = (A[2] + B[2]) * 0.5f;
+            a->meio = l * 0.5f + 0.05f;
+            a->viz = 3;
+            if(q == q0) a->viz &= ~1;
+            if(q == n_arqs - 1) a->viz &= ~2;
+            a->teto = 1; a->h1 = 8.0f; a->prof = 11.0f;            /* S do Senna: setor coberto */
+        }
+#endif
+    }
 
     /* --- passarela sobre a Reta Oposta, com painel de propaganda genérico --- */
     float sp = 1250.0f;
+#ifndef ARQ_ANTIGA
+    passarela_s = sp;
+#endif
     estrutura_sombra(sp, 13.5f, 1.3f, 7.4f);              /* passarela */
     estrutura_sombra(S_PORTICO, 10.9f, 0.6f, 7.3f);       /* pórtico de largada */
+#ifdef ARQ_ANTIGA
     caixa_na_pista(sp, -12.5f, 1.0f, 2.0f, 7.0f, 0, 0xFFB0B4B8, 0xFFB0B4B8);
     caixa_na_pista(sp,  12.5f, 1.0f, 2.0f, 7.0f, 0, 0xFFB0B4B8, 0xFFB0B4B8);
+#else
+    for(int lado = -1; lado <= 1; lado += 2)                 /* pilares brancos em pares (combinam com a treliça) */
+        for(int k = -1; k <= 1; k += 2)
+            caixa_na_pista(sp + k * 0.9f, lado * 12.8f, 0.45f, 0.45f, 7.0f, 0, 0xFFE6EAEE, 0xFFE6EAEE);
+#endif
     caixa_na_pista(sp, 0, 27.0f, 2.6f, 1.0f, 7.0f, 0xFFC8CCD0, 0xFFC8CCD0);
     {
         predio_t *d = caixa_na_pista(sp - 1.4f, 0, 27.0f, 0.2f, 1.8f, 7.2f, 0xFFFFFFFF, 8);
@@ -5062,6 +5987,7 @@ static void criar_textura_arvores(void) {
 static int folha_ativa;
 #define MAX_SOMBRA_CEN 140
 static float sombra_cen[MAX_SOMBRA_CEN][4][3];
+static uint8_t sombra_cen_ret[MAX_SOMBRA_CEN];   /* 1 = construção (sombra retangular); 0 = copa (oval) */
 static int n_sombra_cen;
 /* sombra de um objeto: retângulo no chão (centro, eixos a/b, meias-medidas) */
 static void sombra_chao(float cx, float cy, float cz, float ax, float az, float ha, float hb) {
@@ -5073,6 +5999,7 @@ static void sombra_chao(float cx, float cy, float cz, float ax, float az, float 
         sombra_cen[n_sombra_cen][v][1] = cy;
         sombra_cen[n_sombra_cen][v][2] = cz + az * ha * sa[v] + bz * hb * sb[v];
     }
+    sombra_cen_ret[n_sombra_cen] = 0;
     n_sombra_cen++;
 }
 static void folha_tri(float x0, float y0, float z0, float x1, float y1, float z1, float x2, float y2, float z2, uint32_t c) {
@@ -5267,9 +6194,21 @@ static void desenhar_cenario(void) {
     for(int i = 0; i < n_arqs; i++) {
         arq_t *a = &arqs[i];
         float c[3] = { a->f[0] + a->o[0] * a->prof * 0.5f, a->f[1], a->f[2] + a->o[2] * a->prof * 0.5f };
-        if(dist2_cam(c) > (dist_visao + 80) * (dist_visao + 80) || !na_campo(c, a->meio + a->prof)) continue;
-        desenhar_arquibancada(a);
+        if(dist2_cam(c) > (dist_visao + 80) * (dist_visao + 80) || !na_campo(c, a->meio + a->prof + 10.0f)) continue;
+        if(a->tipo == 2) desenhar_arq_principal(a);
+#ifdef ARQ_ANTIGA
+        else desenhar_arquibancada(a);
+#else
+        else desenhar_arq_compacta(a);
+#endif
     }
+    desenhar_torre();
+#ifndef ARQ_ANTIGA
+    desenhar_passarela();
+#endif
+#ifndef BOX_ANTIGO
+    desenhar_predios_boxes();
+#endif
     CEN_T(1);
     for(int lote = 0; lote < 2; lote++) {     /* 0: o resto; 1: casas com janelas, sob UM cabeçalho */
         if(lote) { CEN_T(2); caixa_lote = 1; }
@@ -5302,6 +6241,7 @@ static void desenhar_cenario(void) {
                         sombra_cen[n_sombra_cen][v][1] = cy;
                         sombra_cen[n_sombra_cen][v][2] = cz + d->r[2] * (d->hx + ex) * sa[v] + d->f[2] * (d->hz + ez) * sb[v];
                     }
+                    sombra_cen_ret[n_sombra_cen] = 1;
                     n_sombra_cen++;
                 }
             }
@@ -5531,6 +6471,8 @@ typedef struct {
     float desliza;              /* m/s de lado, escorregando no barranco */
     float calor;                /* 0..1 disco de freio aquecido (brilho laranja) */
     float freio_in, cab_l;      /* freio deste quadro; inclinação lateral da cabeça suavizada */
+    float w, r, delta;          /* física nova: velocidade de lado (m/s), rotação (rad/s), esterço da roda (rad) */
+    int   na_zebra;
     uint32_t cores[N_CORES];
 } carro_t;
 
@@ -5706,7 +6648,11 @@ static void iniciar_carros(void) {
 #endif
     for(int i = 0; i < N_CARROS; i++) carros[i].cores[C_CAPACETE] = capacete_de(i)->base;
 #ifdef DEMO_AUTO
+#ifdef FISICA_ANTIGA
     carros[0].habil = 1.08f;    /* no demo, o "piloto" passa do limite para mostrar a derrapagem */
+#else
+    carros[0].habil = 1.02f;    /* física nova: um pouco além do limite já escorrega (1,08 ia para a grama) */
+#endif
 #endif
     if(S_INI >= 0) { carros[0].s = S_INI; carros[0].v = F[(int)(S_INI / PASSO) % NF].vlim * 0.9f; }
 #ifdef PARADO
@@ -5905,6 +6851,331 @@ static void colisoes(void) {
         }
 }
 
+#ifndef FISICA_ANTIGA
+/* ======================================================================== */
+/* FÍSICA NOVA (arcade, mas com causa e efeito): MODELO DE BICICLETA         */
+/* Cada carro tem velocidade para a frente (v), de lado (w) e rotação (r).    */
+/* Os pneus da frente e de trás geram força lateral pelo ÂNGULO DE DERIVA     */
+/* (diferença entre para onde a roda aponta e para onde ela anda), com uma    */
+/* curva que SATURA: até o pico o pneu segura e o carro obedece; além dele    */
+/* escorrega. A carga muda de eixo ao frear (frente agarra, traseira solta) e */
+/* ao acelerar (traseira tem tração e perde lado). Tudo em "por massa" (m/s²).*/
+/* Ajudas de arcade: esterço que diminui com a velocidade (o volante cheio    */
+/* pede só um pouco além do limite), estabilizador que segura a traseira sem  */
+/* matar a derrapagem, e o carro em baixa velocidade vira "de bicicleta".     */
+/* ======================================================================== */
+#define FN_L      3.10f          /* entre-eixos (m) */
+#define FN_A      1.60f          /* centro de massa -> eixo da frente */
+#define FN_B      1.50f          /* centro de massa -> eixo de trás (traseira um pouco mais carregada) */
+#define FN_K2     1.00f          /* raio de giração² (m²): inércia de giro por massa (mais leve = mais ágil) */
+#define FN_TRANSF 0.040f         /* transferência de carga por (m/s²) de aceleração longitudinal / g (arcade: pouca) */
+#define FN_AEROB  0.15f          /* asa: +15% de aderência de ~70 km/h a ~200 km/h para cima (curvas médias/rápidas) */
+static inline float fn_aerob(float v) { return 1.0f + FN_AEROB * limitar((v - 20.0f) / 35.0f, 0, 1); }
+#define FN_YD     12.0f          /* amortecedor de giro: a rotação segue o volante sem "passar do ponto" (menos rígido) */
+#define FN_TC     0.40f          /* controle de tração: virando no limite, o motor entrega menos (o carro não "abre") */
+#define FN_RK     1.15f          /* arcade: o volante todo pede 15% além do limite (vira mais, desliza de leve) */
+#define FN_LA     2.5f           /* assistência lateral (1/s): o carro tende a seguir o nariz em vez de escorregar */
+#define FN_RMAX   0.90f          /* rotação máxima (rad/s) em baixa velocidade */
+#define FN_PICO_F 0.085f         /* deriva (rad) do pico do pneu da frente */
+#define FN_PICO_T 0.100f         /* traseira: pico mais largo = mais estável, derrapa de forma progressiva */
+#define FN_TRAS_K 1.06f          /* traseira com um pouco mais de aderência (asa traseira) */
+#define FN_CAPK   1.12f          /* pneu "arcade": +12% (a curva do pneu não chega a 100% o tempo todo; assim
+                                  * o carro contorna na velocidade-limite do traçado, como o jogo supõe) */
+#ifndef FN_ESTAB
+#define FN_ESTAB  0.55f          /* força do estabilizador do jogador (0 = nenhum) */
+#endif
+#define FN_BETA0  0.10f          /* deriva do carro (rad) a partir da qual o estabilizador age */
+
+/* curva do pneu (arcade): sobe e chega ao MÁXIMO no pico (x = 1), depois cai só um pouco
+ * (até 90% em x = 3): o carro desliza "na mão", sem perder o rumo de repente */
+static inline float fn_sat(float x) {
+    float a = fabsf(x), y;
+    if(a < 1.0f) y = a * (1.5f - 0.5f * a * a);
+    else y = 1.0f - 0.05f * limitar(a - 1.0f, 0, 2.0f);
+    return x < 0 ? -y : y;
+}
+/* esterço máximo da roda (rad) nesta velocidade: em baixa, todo o curso; em alta, o
+ * suficiente para pedir ~30% além da aderência (dá para "forçar" e escorregar um pouco) */
+static inline float fn_esterco_max(float v, float mu) {
+    float d = 1.30f * mu * FN_L / (v * v + 1.0f) + 0.6f * FN_PICO_F;
+    return limitar(d, 0.05f, 0.34f);
+}
+/* superfície embaixo do carro: aderência e arrasto extra */
+static void fn_superficie(carro_t *c, const fatia_t *f, float v, float *mu_k, float *a_extra) {
+    c->fora = fabsf(c->x) > 8.6f && !(f->box && c->x < 0);   /* pit lane: asfalto */
+    int na_zebra = !c->fora && f->zebra && fabsf(c->x) > 7.2f;
+    float gr = c->fora ? limitar((fabsf(c->x) - 8.6f) / 1.5f, 0, 1) : 0.0f;
+    *mu_k = (1.0f - 0.35f * gr) * (na_zebra ? 0.96f : 1.0f) * (1.0f - 0.07f * c->vacuo);   /* zebra: perde pouco (antes 10% de repente) */
+    *a_extra = 0;
+    if(c->fora) *a_extra += (1.0f + 0.006f * v * v) * gr;   /* grama: segura menos (arcade) */
+    if(c->fora && (f->brita & (c->x < 0 ? 1 : 2))) { *a_extra += 5.0f + 0.020f * v * v; *mu_k *= 0.75f; }
+    c->na_zebra = na_zebra;
+}
+
+/* Um passo da física nova. acel/freio 0..1; esterco = -1..1 (volante) */
+static void fisica_nova(carro_t *c, float acel, float freio, float esterco, float dt, float estab) {
+    c->freio_in = freio;
+    {   /* disco de freio */
+        float alvo = limitar(freio * c->v / 60.0f, 0, 1);
+        c->calor += (alvo - c->calor) * limitar((alvo > c->calor ? 3.0f : 0.5f) * dt, 0, 1);
+    }
+    const int SUB = 2;
+    float h = dt / SUB;
+    float beta_max = 0, satur_t = 0;
+    for(int sp = 0; sp < SUB; sp++) {
+        const fatia_t *f = fatia_em(c->s);
+        float v = c->v, w = c->w, r = c->r;
+        float va = fabsf(v);
+        float mu_k, a_extra;
+        fn_superficie(c, f, va, &mu_k, &a_extra);
+        float mu = aderencia(va) * mu_k;
+
+        /* --- longitudinal (motor, freio, arrasto, rampa, grama) --- */
+        float a_motor = acel * motor(va);
+        {   /* tração: o pneu não acelera tudo e vira tudo ao mesmo tempo */
+            float uso = limitar(fabsf(v * r) / (mu * FN_CAPK * fn_aerob(va) + 0.1f), 0, 1);
+            float kt = limitar((uso - 0.5f) / 0.5f, 0, 1);   /* só perto do limite do pneu */
+            a_motor *= 1.0f - FN_TC * kt * kt;
+        }
+        float a_freio = freio * desaceleracao(va) * (c->fora ? 0.55f : 1.0f);
+        float rampa = f->rampa;
+        if(c->fora) rampa = (chao_preciso(c->s + 2.0f, c->x) - chao_preciso(c->s - 2.0f, c->x)) / 4.0f;
+        float res = arrasto(va) * (1.0f - 0.30f * c->vacuo) + a_extra + a_freio;
+        float ax = a_motor - 9.8f * rampa - (v >= 0 ? res : -res);
+        if(fabsf(v) < 0.5f && acel < 0.05f) ax = -v * 4.0f;     /* parado: não anda sozinho */
+
+        /* --- carga em cada eixo (frear joga peso na frente) --- */
+        float wf = FN_B / FN_L - (ax > 0 ? 0.0f : FN_TRANSF) * (ax / 9.8f) * 2.0f;   /* acelerar não tira peso da frente */
+        wf = limitar(wf, 0.30f, 0.56f);        /* frear não deixa a traseira "solta" demais */
+        float wr = 1.0f - wf;
+        float kaero = fn_aerob(va);
+        float cap_f = mu * wf * FN_CAPK * kaero, cap_r = mu * wr * FN_TRAS_K * FN_CAPK * kaero;
+        /* círculo de aderência: tração (traseira) e freio (os dois eixos) usam parte do pneu */
+        float tr = a_motor / (mu + 0.1f);
+        float fr = a_freio / (mu + 0.1f);
+        cap_r *= sqrtf(limitar(1.0f - 0.18f * tr * tr - 0.05f * fr * fr, 0.50f, 1.0f));
+        cap_f *= sqrtf(limitar(1.0f - 0.12f * fr * fr, 0.55f, 1.0f));
+
+        /* --- volante -> ROTAÇÃO desejada (proporcional: volante todo = limite do pneu nesta
+         * velocidade); a roda esterça o que a geometria pede para essa rotação --- */
+        float ue0 = va > 3.0f ? va : 3.0f;
+        float r_max = FN_RK * mu * FN_CAPK * kaero / ue0;
+        if(r_max > FN_RMAX) r_max = FN_RMAX;
+        float r_cmd = esterco * r_max;
+        float delta = atanf(FN_L * r_cmd / ue0);
+        c->delta = delta;
+
+        /* --- pneus: ângulo de deriva e força lateral (saturando) --- */
+        float ue = va > 3.0f ? va : 3.0f;
+        float sv = v >= 0 ? 1.0f : -1.0f;
+        float af = atan2f(w + FN_A * r, ue) - delta * sv;
+        float ar = atan2f(w - FN_B * r, ue);
+        float Ff = -cap_f * fn_sat(af / FN_PICO_F);
+        float Fr = -cap_r * fn_sat(ar / FN_PICO_T);
+        float cd = cosf(delta);
+
+        float dw = Ff * cd + Fr - v * r;
+        float dr = (FN_A * Ff * cd - FN_B * Fr) / FN_K2;
+        float dv = ax + w * r - 0.3f * Ff * sinf(delta);   /* arcade: a curva freia pouco o carro (fluido) */
+        dv -= fabsf(ar) * va * 0.015f;                   /* pneu de trás arrastando de lado (arcade: quase nada) */
+
+        /* --- ESTABILIZADOR (arcade): passando da deriva BETA0, um torque leva o nariz de volta
+         * para onde o carro anda; não age com o carro quase parado. Contra-esterço ajuda mais. */
+        if(va > 5.0f) { dr -= FN_YD * (r - r_cmd); dw -= FN_LA * w; }   /* rotação acompanha o volante; carro segue o nariz (arcade) */
+        float beta = atan2f(w, ue);
+        if(va > 8.0f && fabsf(beta) > FN_BETA0) {
+            float ex = fabsf(beta) - FN_BETA0;
+            float contra = (esterco * beta > 0) ? 1.0f + 1.5f * fabsf(esterco) : 1.0f;   /* volante para o lado da derrapagem */
+            dr += (beta > 0 ? 1.0f : -1.0f) * estab * (1.0f + 1.5f * freio) * contra * 14.0f * ex;   /* freando: segura mais */
+            dw -= w * estab * 1.2f * ex;
+        }
+        /* baixa velocidade: vira como bicicleta (sem pneus "mágicos" a 0 km/h) */
+        float kin = limitar((6.0f - va) / 4.0f, 0, 1);
+        r += dr * h; w += dw * h; v += dv * h;
+        if(kin > 0) {
+            float r_k = v * tanf(delta) / FN_L;
+            r += (r_k - r) * kin;
+            w -= w * kin * limitar(8.0f * h, 0, 1);
+        }
+        if(v < -6.0f) v = -6.0f;                         /* de ré, só o que sobrou de um rodopio */
+
+        /* --- movimento no referencial da pista --- */
+        float cp = cosf(c->psi), sp_ = sinf(c->psi);
+        float vs = v * cp - w * sp_;
+        float vx = v * sp_ + w * cp;
+        if(c->fora) {                                    /* barranco: escorrega para o lado mais baixo */
+            float incl = (chao_preciso(c->s, c->x + 0.5f) - chao_preciso(c->s, c->x - 0.5f));
+            c->desliza += (limitar(-incl * 9.8f * 0.15f, -1.0f, 1.0f) - c->desliza) * limitar(1.5f * h, 0, 1);
+            v -= incl * sp_ * 9.8f * 0.5f * h;
+        } else c->desliza *= 1.0f - limitar(6.0f * h, 0, 1);
+        vx += c->desliza;
+        float x_ant = c->x;
+        c->s += vs * h;
+        c->x += vx * h;
+        c->psi += (r - f->curva * vs) * h;
+        /* MURO DO PIT (0,6 m, entre -9,8 e -10,4): bate dos dois lados, como o muro de fora */
+        if(F[(int)(c->s / PASSO) % NF].pitmuro) {
+            float xw = 0, sgw = 0;
+            if(x_ant >= -9.8f && c->x < -9.8f) { xw = -9.8f; sgw = -1.0f; }
+            else if(x_ant <= -10.4f && c->x > -10.4f) { xw = -10.4f; sgw = 1.0f; }
+            if(sgw != 0) {
+                c->x = xw;
+                cp = cosf(c->psi); sp_ = sinf(c->psi);
+                vs = v * cp - w * sp_; vx = v * sp_ + w * cp;
+                float vn = vx * sgw;
+                if(vn > 0) {
+                    vx = -sgw * vn * 0.25f;
+                    float atr = 0.45f * 1.25f * vn;
+                    vs = vs > 0 ? (vs - atr > vs * 0.25f ? vs - atr : vs * 0.25f) : vs;
+                    r += -sgw * 0.30f * vn * (c->psi * sgw > 0 ? 1.0f : 0.4f);
+                    v = vs * cp + vx * sp_; w = -vs * sp_ + vx * cp;
+                    if(vn > 3.0f && c == &carros[0]) { float kq = limitar(vn / 15.0f, 0.3f, 1.0f); if(kq > batida_jogador) batida_jogador = kq; }
+                }
+            }
+        }
+        if(c->psi > PI_F) c->psi -= 2 * PI_F;
+        if(c->psi < -PI_F) c->psi += 2 * PI_F;
+
+        /* --- muro de pneus no fim da grama: batida com restituição e giro --- */
+        if(fabsf(c->x) > 24.0f) {
+            float sg = c->x > 0 ? 1.0f : -1.0f;
+            c->x = sg * 24.0f;
+            if(c->desliza * sg > 0) c->desliza = 0;
+            float contra = vx * sg;                       /* velocidade contra o muro */
+            if(contra > 0) {
+                cp = cosf(c->psi); sp_ = sinf(c->psi);
+                vs = v * cp - w * sp_; vx = v * sp_ + w * cp;
+                float vn = vx * sg;
+                vx = -sg * vn * 0.25f;                     /* quica pouco */
+                float atr = 0.45f * 1.25f * vn;            /* atrito ao longo do muro */
+                vs = vs > 0 ? (vs - atr > vs * 0.25f ? vs - atr : vs * 0.25f) : vs;
+                r += -sg * 0.30f * vn * (c->psi * sg > 0 ? 1.0f : 0.4f);   /* o nariz é empurrado para longe do muro */
+                v = vs * cp + vx * sp_; w = -vs * sp_ + vx * cp;
+                if(vn > 3.0f && c == &carros[0]) { float k = limitar(vn / 15.0f, 0.3f, 1.0f); if(k > batida_jogador) batida_jogador = k; }
+            } else if(fabsf(vx) < 0.5f) {
+                v *= 1.0f - limitar(0.6f * h, 0, 1);       /* raspando */
+            }
+        }
+        c->v = v; c->w = w; c->r = r;
+        if(c->s >= COMPR) {
+            c->s -= COMPR;
+            if(c->volta >= 0 && (c->melhor <= 0 || c->t_volta < c->melhor)) c->melhor = c->t_volta;
+            c->volta++;
+            c->t_volta = 0;
+        }
+        if(c->s < 0) { c->s += COMPR; c->volta--; }       /* cruzou a linha de ré: a volta não conta duas vezes */
+        if(fabsf(beta) > beta_max) beta_max = fabsf(beta);
+        float sr = fabsf(ar) / FN_PICO_T;
+        if(sr > satur_t) satur_t = sr;
+        c->lado_deriva = beta > 0 ? -1.0f : 1.0f;
+    }
+    /* derrapagem para fumaça/som: deriva do carro ou traseira passada do pico */
+    float k = limitar((beta_max - 0.06f) / 0.18f, 0, 1);
+    float k2 = limitar((satur_t - 1.1f) / 1.2f, 0, 1);
+    float alvo = c->v > 12.0f ? (k > k2 ? k : k2) : 0;
+    c->deriva += (alvo - c->deriva) * limitar(10.0f * dt, 0, 1);
+    c->derrapando = c->deriva > 0.15f;
+    float kmh = fabsf(c->v) * 3.6f;
+    c->marcha = kmh < 90 ? 1 : kmh < 130 ? 2 : kmh < 165 ? 3 : kmh < 200 ? 4 : kmh < 235 ? 5 : kmh < 270 ? 6 : 7;
+}
+
+/* IA no modelo novo: quer uma rotação (seguir a curva + ir para a faixa alvo) e
+ * calcula o esterço para isso, com realimentação da rotação real */
+static void ia_pilotar_nova(carro_t *c, float *acel, float *freio, float *esterco) {
+    const fatia_t *f = fatia_em(c->s);
+    const fatia_t *f2 = fatia_em(c->s + 20.0f);
+    float vt = (f->vlim < f2->vlim ? f->vlim : f2->vlim) * c->habil * 0.97f;
+    if(fator_grip < 0.999f) vt *= sqrtf(fator_grip) * 0.97f;
+    *acel = limitar((vt - c->v) * 0.4f + 0.4f, 0, 1);        /* dosa o pé (não é liga/desliga) */
+    if(c->fora) { if(vt > 45.0f) vt = 45.0f; *acel = limitar((vt - c->v) * 0.4f + 0.4f, 0, 1); }   /* na grama: volta devagar */
+    *freio = c->v > vt + 1.0f ? limitar((c->v - vt) * 0.5f, 0.3f, 1.0f) : 0.0f;   /* freia forte, em linha reta */
+    if(fabsf(c->psi) > 0.9f) { *acel = 0.3f; *freio = 0; }   /* rodou: endireita devagar */
+    for(int i = 0; i < N_CARROS; i++) {
+        carro_t *o = &carros[i];
+        if(o == c) continue;
+        float ds = fmodf(o->s - c->s + COMPR, COMPR);
+        if(ds < 25.0f && fabsf(o->x - c->x) < 2.4f && o->v < c->v + 1.0f)
+            c->alvo_x = o->x > 0 ? o->x - 3.2f : o->x + 3.2f;
+    }
+    c->alvo_x = limitar(c->alvo_x, -5.2f, 5.2f);
+    float psi_d = limitar(0.06f * (c->alvo_x - c->x), -0.12f, 0.12f);
+    float ue = c->v > 3.0f ? c->v : 3.0f;
+    float r_d = f->curva * c->v + 3.0f * (psi_d - c->psi);
+    /* esterço = o que a geometria pede para essa rotação + correção pela rotação real
+     * (sem "contra-esterço" pela deriva: na curva normal o carro já anda um pouco de lado) */
+    float r_max = FN_RK * aderencia(fabsf(c->v)) * FN_CAPK * fn_aerob(fabsf(c->v)) / ue;
+    if(r_max > FN_RMAX) r_max = FN_RMAX;
+    *esterco = limitar(r_d / r_max, -1, 1);                    /* o volante já é "rotação" */
+    c->volante = *esterco;
+}
+
+/* COLISÕES POR IMPULSO: cada carro = 2 círculos (frente/trás) no plano (s, x). O toque
+ * troca velocidade e dá GIRO conforme onde bateu (na roda traseira = o carro rodopia). */
+#define FN_RC 0.92f              /* raio de cada círculo (largura ~1,8 m) */
+#define FN_DC 1.30f              /* distância de cada círculo ao centro */
+static void colisoes_novas(void) {
+    for(int i = 0; i < N_CARROS; i++)
+        for(int j = i + 1; j < N_CARROS; j++) {
+            carro_t *a = &carros[i], *b = &carros[j];
+            float ds = fmodf(b->s - a->s + COMPR * 1.5f, COMPR) - COMPR * 0.5f;
+            float dx = b->x - a->x;
+            if(fabsf(ds) > 6.0f || fabsf(dx) > 3.0f) continue;
+            float ha[2] = { cosf(a->psi), sinf(a->psi) }, hb[2] = { cosf(b->psi), sinf(b->psi) };
+            /* par de círculos mais encaixado */
+            float melhor = 0, n[2] = { 0, 0 }, pa[2] = { 0, 0 }, pb[2] = { 0, 0 };
+            for(int ka = -1; ka <= 1; ka += 2)
+                for(int kb = -1; kb <= 1; kb += 2) {
+                    float ca[2] = { ha[0] * FN_DC * ka, ha[1] * FN_DC * ka };
+                    float cb[2] = { ds + hb[0] * FN_DC * kb, dx + hb[1] * FN_DC * kb };
+                    float d0 = cb[0] - ca[0], d1 = cb[1] - ca[1];
+                    float d = sqrtf(d0 * d0 + d1 * d1);
+                    float pen = 2 * FN_RC - d;
+                    if(pen > melhor && d > 1e-4f) {
+                        melhor = pen; n[0] = d0 / d; n[1] = d1 / d;
+                        pa[0] = ca[0] + n[0] * FN_RC; pa[1] = ca[1] + n[1] * FN_RC;   /* ponto de contato, relativo a A */
+                        pb[0] = pa[0] - ds; pb[1] = pa[1] - dx;                         /* relativo a B */
+                    }
+                }
+            if(melhor <= 0) continue;
+            /* velocidades no plano (s, x) */
+            float va[2] = { a->v * ha[0] - a->w * ha[1], a->v * ha[1] + a->w * ha[0] };
+            float vb[2] = { b->v * hb[0] - b->w * hb[1], b->v * hb[1] + b->w * hb[0] };
+            float pva[2] = { va[0] - a->r * pa[1], va[1] + a->r * pa[0] };
+            float pvb[2] = { vb[0] - b->r * pb[1], vb[1] + b->r * pb[0] };
+            float rel = (pvb[0] - pva[0]) * n[0] + (pvb[1] - pva[1]) * n[1];
+            if(rel < 0) {                                   /* aproximando: impulso */
+                float ra = pa[0] * n[1] - pa[1] * n[0], rb = pb[0] * n[1] - pb[1] * n[0];
+                float J = -(1.0f + 0.20f) * rel / (2.0f + ra * ra / FN_K2 + rb * rb / FN_K2);
+                /* atrito tangencial (raspar de lado tira um pouco de velocidade) */
+                float t[2] = { -n[1], n[0] };
+                float relt = (pvb[0] - pva[0]) * t[0] + (pvb[1] - pva[1]) * t[1];
+                float rta = pa[0] * t[1] - pa[1] * t[0], rtb = pb[0] * t[1] - pb[1] * t[0];
+                float Jt = -relt / (2.0f + rta * rta / FN_K2 + rtb * rtb / FN_K2);
+                Jt = limitar(Jt, -0.35f * J, 0.35f * J);
+                float I[2] = { J * n[0] + Jt * t[0], J * n[1] + Jt * t[1] };
+                va[0] -= I[0]; va[1] -= I[1]; vb[0] += I[0]; vb[1] += I[1];
+                a->r -= (pa[0] * I[1] - pa[1] * I[0]) / FN_K2;
+                b->r += (pb[0] * I[1] - pb[1] * I[0]) / FN_K2;
+                a->v = va[0] * ha[0] + va[1] * ha[1]; a->w = -va[0] * ha[1] + va[1] * ha[0];
+                b->v = vb[0] * hb[0] + vb[1] * hb[1]; b->w = -vb[0] * hb[1] + vb[1] * hb[0];
+                if((i == 0 || j == 0) && J > 1.2f) {
+                    float fq = limitar(J / 10.0f, 0.15f, 0.9f);
+                    if(fq > batida_jogador) batida_jogador = fq;
+                    if(fq > baque) baque = fq;
+                }
+            }
+            /* separa a sobreposição (metade para cada) */
+            float sep = melhor * 0.5f;
+            a->s -= n[0] * sep; a->x -= n[1] * sep;
+            b->s += n[0] * sep; b->x += n[1] * sep;
+            if(a->s < 0) a->s += COMPR;
+            if(a->s >= COMPR) a->s -= COMPR;
+            if(b->s < 0) b->s += COMPR;
+            if(b->s >= COMPR) b->s -= COMPR;
+        }
+}
+#endif
+
 /* Base 3D do carro no mundo, a partir de (s, x, psi). */
 static void base_carro(const carro_t *c, float P[3], float R[3], float U[3], float Fr[3]) {
     float fp[3], dp[3];
@@ -5921,7 +7192,11 @@ static void base_carro(const carro_t *c, float P[3], float R[3], float U[3], flo
         fp[0] = fp[0] / h * m; fp[2] = fp[2] / h * m; fp[1] = g * m;
     }
     /* escorregando, a traseira "abre": o carro aparece virado para dentro */
+#ifdef FISICA_ANTIGA
     float ang = c->psi + c->lado_deriva * c->deriva * 0.16f;
+#else
+    float ang = c->psi;                          /* física nova: o ângulo já é o de verdade (derrapagem inclusa) */
+#endif
     float cs = cosf(ang), sn = sinf(ang);
     Fr[0] = fp[0] * cs + dp[0] * sn; Fr[1] = fp[1] * cs; Fr[2] = fp[2] * cs + dp[2] * sn;
     R[0] = -Fr[2]; R[1] = 0; R[2] = Fr[0];
@@ -6037,6 +7312,26 @@ static void mv_prisma(const float P[3], const float R[3], const float Fr[3], con
         k++; mv_tri(&top[i], &bot[j], &top[j], k == ntri); if(k == ntri) pvr_prim(&hdr_mv, sizeof(hdr_mv));
     }
 }
+/* prisma VERTICAL no mundo: contorno (x, z) de y0 a y1 */
+static void mv_prisma_v(const float (*pts)[2], int n, float y0, float y1) {
+    vv_t top[12], bot[12];
+    for(int i = 0; i < n; i++) {
+        para_vista(pts[i][0], y1, pts[i][1], 0, &top[i]);
+        para_vista(pts[i][0], y0, pts[i][1], 0, &bot[i]);
+        if(top[i].z > -PERTO || bot[i].z > -PERTO) return;
+    }
+    int ntri = 2 * (n - 2) + 2 * n, k = 0;
+    for(int i = 1; i + 1 < n; i++) { k++; mv_tri(&top[0], &top[i], &top[i + 1], k == ntri); if(k == ntri) pvr_prim(&hdr_mv, sizeof(hdr_mv)); }
+    for(int i = 1; i + 1 < n; i++) { k++; mv_tri(&bot[0], &bot[i + 1], &bot[i], k == ntri); if(k == ntri) pvr_prim(&hdr_mv, sizeof(hdr_mv)); }
+    for(int i = 0; i < n; i++) {
+        int j = (i + 1) % n;
+        k++; mv_tri(&top[i], &bot[i], &bot[j], k == ntri); if(k == ntri) pvr_prim(&hdr_mv, sizeof(hdr_mv));
+        k++; mv_tri(&top[i], &bot[j], &top[j], k == ntri); if(k == ntri) pvr_prim(&hdr_mv, sizeof(hdr_mv));
+    }
+}
+#ifndef MV_CENARIO
+#define MV_CENARIO 1          /* sombras do cenário também como VOLUME (borda nítida no chão da pista) */
+#endif
 /* estruturas que fazem sombra dinâmica sobre a pista e os carros */
 #define MAX_ESTR 4
 static float estr_P[MAX_ESTR][3], estr_R[MAX_ESTR][3], estr_F[MAX_ESTR][3], estr_d[MAX_ESTR][3];
@@ -6071,8 +7366,11 @@ static void desenhar_sombras_mv(void) {
         pvr_mod_compile(&hdr_mv_ult, PVR_LIST_OP_MOD, PVR_MODIFIER_INCLUDE_LAST_POLY, PVR_CULLING_NONE);
         mv_pronto = 1;
     }
-    if(sol < 0.08f || LUZ[1] < 0.15f || (!mv_n && !n_estr)) { mv_n = 0; return; }
+    if(sol < 0.08f || LUZ[1] < 0.15f || (!mv_n && !n_estr && !(MV_CENARIO && n_sombra_cen))) { mv_n = 0; return; }
     pvr_set_shadow_scale(1, limitar(1.0f - 0.42f * sol, 0.5f, 1.0f));
+#ifdef MV_TESTE
+    pvr_set_shadow_scale(1, 0.15f);              /* teste: volumes bem escuros para ver onde caem */
+#endif
     float ly = LUZ[1] > 0.2f ? LUZ[1] : 0.2f;
     pvr_prim(&hdr_mv, sizeof(hdr_mv));
     /* CARRO: contorno de cima (convexo, sem degraus) + as 4 rodas separadas */
@@ -6099,6 +7397,42 @@ static void desenhar_sombras_mv(void) {
         float q[4][2] = { { -estr_d[k][0], -estr_d[k][1] }, { estr_d[k][0], -estr_d[k][1] }, { estr_d[k][0], estr_d[k][1] }, { -estr_d[k][0], estr_d[k][1] } };
         mv_prisma(estr_P[k], estr_R[k], estr_F[k], q, 4, estr_d[k][2], ly);
     }
+    /* SOMBRAS DO CENÁRIO (copas e construções) como VOLUME: o chip escurece o asfalto, a zebra,
+     * a brita e a grama dentro delas com borda nítida (por cima da mancha suave translúcida,
+     * que continua cobrindo o resto do chão) */
+#ifdef MV_TESTE
+    {   /* teste: prisma fixo 25 m à frente do jogador + quantas sombras chegaram aqui */
+        float P[3], R[3], U[3], Fr[3];
+        base_carro(&carros[0], P, R, U, Fr);
+        float c0[2] = { P[0] + Fr[0] * 25.0f, P[2] + Fr[2] * 25.0f };
+        float pts[4][2] = { { c0[0] - 3, c0[1] - 3 }, { c0[0] + 3, c0[1] - 3 }, { c0[0] + 3, c0[1] + 3 }, { c0[0] - 3, c0[1] + 3 } };
+        mv_prisma_v(pts, 4, P[1] - 2.5f, P[1] + 0.25f);
+        static int q; if((q++ % 60) == 0) printf("MV_TESTE: n_sombra_cen=%d\n", n_sombra_cen);
+    }
+#endif
+    if(MV_CENARIO) {
+        static const float CS[8] = { 1, 0.7071f, 0, -0.7071f, -1, -0.7071f, 0, 0.7071f };
+        for(int i = 0; i < n_sombra_cen; i++) {
+            const float (*q)[3] = sombra_cen[i];
+            float c[3] = { (q[0][0] + q[2][0]) * 0.5f, q[0][1], (q[0][2] + q[2][2]) * 0.5f };
+            if(dist2_cam(c) > 110.0f * 110.0f) continue;
+            float pts[8][2];
+            int n;
+            if(sombra_cen_ret[i]) {
+                n = 4;
+                for(int v = 0; v < 4; v++) { pts[v][0] = q[v][0]; pts[v][1] = q[v][2]; }
+            } else {                                   /* oval inscrita no retângulo */
+                n = 8;
+                float ax = (q[1][0] - q[0][0]) * 0.5f, az = (q[1][2] - q[0][2]) * 0.5f;
+                float bx = (q[3][0] - q[0][0]) * 0.5f, bz = (q[3][2] - q[0][2]) * 0.5f;
+                for(int k = 0; k < 8; k++) {
+                    float co = CS[k], si = CS[(k + 6) & 7];
+                    pts[k][0] = c[0] + ax * co + bx * si; pts[k][1] = c[2] + az * co + bz * si;
+                }
+            }
+            mv_prisma_v(pts, n, c[1] - 2.5f, c[1] + 0.25f);  /* só a faixa do chão (não pega os carros) */
+        }
+    }
     mv_n = 0;
 }
 static void desenhar_sombras_tr(void) {
@@ -6109,7 +7443,8 @@ static void desenhar_sombras_tr(void) {
 #endif
     if(n_sombra_cen && sol > 0.05f) {
         pvr_prim(&hdr_sombra, sizeof(hdr_sombra));
-        uint32_t a = (uint32_t)(limitar(140 * sol, 0, 170)) << 24;
+        /* com o volume ligado, o chão da pista já escurece por ele: a mancha fica mais leve */
+        uint32_t a = (uint32_t)(limitar((MV_CENARIO ? 95 : 140) * sol, 0, 170)) << 24;
         static const float U[4] = { 0, 1, 1, 0 }, V[4] = { 0, 0, 1, 1 };
         for(int i = 0; i < n_sombra_cen; i++) {
             vvt_t t[4];
@@ -6493,13 +7828,279 @@ static void desenhar_calor_tr(void) {
 #ifndef SEM_CARRO_OBJ
 #include "carro_obj.h"
 static pvr_poly_hdr_t hdr_obj[OBJ_NPINT];
+static pvr_poly_hdr_t hdr_obj_s[2][OBJ_NPINT];   /* strips: sombreamento PLANO + descarte de costas no PVR ([1] = imagem espelhada) */
 static int obj_ok;
 static int obj_pint[N_CARROS];               /* -1 = modelo original do jogo */
 #ifndef JOGADOR_OBJ
-#define JOGADOR_OBJ 0
+#define JOGADOR_OBJ 1                        /* o jogador começa com a 1a equipe do .obj */
 #endif
-static int jogador_obj = JOGADOR_OBJ;        /* 0 = carro original; 1..11 = equipe do .obj */
-static uint8_t obj_ck_pula[OBJ_NTRI];         /* 1 = some na visão de cockpit (em volta da câmera) */
+static int jogador_obj = JOGADOR_OBJ;        /* 0 = carro original; 1..OBJ_NPINT = equipe do .obj */
+/* uma malha do .obj (LOD0 = OBJ_*, LOD1 = OBJ1_* quando existe).
+ * plano: modelo facetado -> vértices só com posição e luz POR TRIÂNGULO (tn) */
+typedef struct {
+    int ntri, nv;
+    const int *pini, *vini;
+    const float (*v)[6];
+    const float (*tn)[3];
+    const uint16_t (*t)[3];
+    const float (*uv)[3][2];
+    const float (*roda)[3];
+    uint8_t *ck;                             /* 1 = some na visão de cockpit (em volta da câmera) */
+    /* TRIANGLE STRIPS (só no modelo facetado): slen = tamanho de cada strip, spini = strips por
+     * parte, sv = vértice (posição), st = triângulo que o vértice fecha (luz da face), suv = UV */
+    const int *spini;
+    const uint8_t *slen;
+    const uint16_t *sv, *st;
+    const float (*suv)[2];
+    const uint8_t *tao;                      /* oclusão ambiente de cada triângulo (pré-calculada no PC) */
+    float (*vn)[3];                          /* normal SUAVE de cada vértice (média das faces): só p/ o reflexo */
+} malha_obj_t;
+#ifdef OBJ_PLANO
+#define OBJ_TN(px) px##_TN
+#define OBJ_TAO(px) px##_TAO
+#define OBJ_STRIPS(px) px##_SPINI, px##_SLEN, px##_SV, px##_ST, px##_SUV
+#else
+#define OBJ_TN(px) NULL
+#define OBJ_TAO(px) NULL
+#define OBJ_STRIPS(px) NULL, NULL, NULL, NULL, NULL
+#endif
+#ifndef OBJ_USAR_STRIPS
+#define OBJ_USAR_STRIPS 1                    /* 0 = sempre triângulo a triângulo (teste) */
+#endif
+static uint8_t obj_ck0[OBJ_NTRI];
+static float obj_vn0[OBJ_NV][3];
+static malha_obj_t malha0 = { OBJ_NTRI, OBJ_NV, OBJ_PARTE_INI, OBJ_VPARTE_INI, OBJ_V, OBJ_TN(OBJ), OBJ_T, OBJ_UV, OBJ_RODA, obj_ck0, OBJ_STRIPS(OBJ), OBJ_TAO(OBJ), obj_vn0 };
+#ifdef OBJ_TEM_LOD1
+static uint8_t obj_ck1[OBJ1_NTRI];
+static float obj_vn1[OBJ1_NV][3];
+static malha_obj_t malha1 = { OBJ1_NTRI, OBJ1_NV, OBJ1_PARTE_INI, OBJ1_VPARTE_INI, OBJ1_V, OBJ_TN(OBJ1), OBJ1_T, OBJ1_UV, OBJ1_RODA, obj_ck1, OBJ_STRIPS(OBJ1), OBJ_TAO(OBJ1), obj_vn1 };
+#define OBJ_NV_MAX (OBJ_NV > OBJ1_NV ? OBJ_NV : OBJ1_NV)
+#else
+#define malha1 malha0
+#define OBJ_NV_MAX OBJ_NV
+#endif
+#ifndef OBJ_LOD0_RIVAIS
+#define OBJ_LOD0_RIVAIS 1                   /* rivais mais perto no LOD0 (com strips custa ~2 fps no Flycast; 0 = todos no LOD1) */
+#endif
+#ifndef OBJ_CULL_FRENTE
+#define OBJ_CULL_FRENTE PVR_CULLING_CCW      /* descarte do PVR que deixa as faces da frente (imagem normal; CW deixava o carro oco) */
+#endif
+/* IMPOSTORES: rival a mais de OBJ_IMP_DIST vira um quadro (5,6 x 2,8 m) virado para a câmera,
+ * com a "foto" do carro no ângulo mais próximo (16 ângulos, feitas no PC: conv_obj.py).
+ * Vão na lista de recorte (punch-through): fundo transparente sem ordenar. */
+#ifndef OBJ_IMP_DIST
+#define OBJ_IMP_DIST 80.0f                   /* m (-DSEM_IMPOSTOR desliga) */
+#endif
+#if defined(TEXB_OBJ_IMP) && !defined(SEM_IMPOSTOR)
+#define OBJ_IMPOSTOR 1
+static void hdr_bin(pvr_poly_hdr_t *h, int ofs, int w, int hh, int fmt4444, int lista, int fog, int alfa_mod, int soma);
+static pvr_poly_hdr_t hdr_obj_imp;
+typedef struct { float q[4][3]; float u0, v0; uint32_t cor; } imp_t;
+static imp_t imp_lista[N_CARROS];
+static int n_imp;
+static void desenhar_impostores_pt(void) {
+    if(!n_imp) return;
+    pvr_prim(&hdr_obj_imp, sizeof(pvr_poly_hdr_t));
+    for(int i = 0; i < n_imp; i++) {
+        const imp_t *m = &imp_lista[i];
+        const float du = 31.0f / 128.0f, dv = 15.0f / 512.0f;
+        const float U[4] = { m->u0, m->u0 + du, m->u0 + du, m->u0 }, V[4] = { m->v0 + dv, m->v0 + dv, m->v0, m->v0 };
+        vvt_t t[4];
+        for(int v = 0; v < 4; v++) {
+            vv_t q;
+            para_vista(m->q[v][0], m->q[v][1], m->q[v][2], 0, &q);
+            t[v].x = q.x; t[v].y = q.y; t[v].z = q.z; t[v].u = U[v]; t[v].v = V[v]; t[v].c = m->cor; t[v].o = 0;
+        }
+        poligono_tex(t, 4);
+    }
+    n_imp = 0;
+}
+/* registra o impostor do carro (só no quadro principal); devolve 1 se o carro vai como impostor */
+static int obj_impostor(const carro_t *c, const float P[3], const float R[3], const float Fr[3]) {
+    if(!gravar_sombra || ESPELHAR < 0 || c == carros || n_imp >= N_CARROS) return 0;
+    float w[3] = { cam_p[0] - P[0], cam_p[1] - P[1], cam_p[2] - P[2] };
+    if(w[0] * w[0] + w[2] * w[2] < OBJ_IMP_DIST * OBJ_IMP_DIST) return 0;
+    float wx = w[0] * R[0] + w[1] * R[1] + w[2] * R[2], wz = w[0] * Fr[0] + w[1] * Fr[1] + w[2] * Fr[2];
+    int k = (int)floorf(atan2f(wx, wz) * (16.0f / (2.0f * PI_F)) + 0.5f);
+    k = ((k % 16) + 16) % 16;
+    imp_t *m = &imp_lista[n_imp++];
+    float il = 1.0f / sqrtf(w[0] * w[0] + w[2] * w[2]);
+    float vx = -w[0] * il, vz = -w[2] * il;                     /* câmera -> carro (horizontal) */
+    float rx = vz, rz = -vx;                                    /* direita da tela (como no conv_obj) */
+    const float a[4] = { -2.8f, 2.8f, 2.8f, -2.8f }, b[4] = { -0.35f, -0.35f, 2.45f, 2.45f };
+    for(int v = 0; v < 4; v++) {
+        m->q[v][0] = P[0] + rx * a[v]; m->q[v][1] = P[1] + b[v]; m->q[v][2] = P[2] + rz * a[v];
+    }
+    int L = obj_pint[c - carros];
+    m->u0 = ((k & 3) * 32 + 0.5f) / 128.0f;
+    m->v0 = (L * 64 + (k >> 2) * 16 + 0.5f) / 512.0f;
+    float kb = brilho * luz_base * 1.05f + 0.05f, kd = brilho * luz_dir * 1.05f;
+    int g = (int)(limitar(kb + kd * 0.55f, 0, 1) * 255);
+    m->cor = 0xFF000000 | (uint32_t)g * 0x010101u;
+    return 1;
+}
+#endif
+#ifndef OBJ_ASM
+#define OBJ_ASM 1                            /* transformação em lote com ftrv (0 = caminho em C) */
+#endif
+/* LAÇO EM ASSEMBLY do .obj: lê x,y,z de cada vértice (linhas de 6 floats: posição + normal),
+ * ftrv com a XMTRX, 1/|z| com fsrra e projeção; grava x,y,z,sx,sy,iz (linhas de 6 floats).
+ * k4 = { ESPELHAR*FOCO*XS, -FOCO, CX*XS, CY } */
+static void obj_lote(const float *src, float *dst, int n, const float *k4) {
+    if(n <= 0) return;
+    __asm__ __volatile__(
+        "fmov.s  @%[k]+,fr12\n\t"
+        "fmov.s  @%[k]+,fr13\n\t"
+        "fmov.s  @%[k]+,fr14\n\t"
+        "fmov.s  @%[k]+,fr15\n"
+        "1:\n\t"
+        "fmov.s  @%[s]+,fr4\n\t"
+        "fmov.s  @%[s]+,fr5\n\t"
+        "fmov.s  @%[s]+,fr6\n\t"
+        "add     #12,%[s]\n\t"      /* pula a normal */
+        "fldi1   fr7\n\t"
+        "ftrv    xmtrx,fv4\n\t"
+        "add     #24,%[d]\n\t"
+        "fmov    fr6,fr8\n\t"
+        "fmul    fr6,fr8\n\t"
+        "fsrra   fr8\n\t"           /* 1/|z| */
+        "fmov    fr4,fr9\n\t"
+        "fmul    fr12,fr9\n\t"
+        "fmul    fr8,fr9\n\t"
+        "fadd    fr14,fr9\n\t"      /* sx */
+        "fmov    fr5,fr10\n\t"
+        "fmul    fr13,fr10\n\t"
+        "fmul    fr8,fr10\n\t"
+        "fadd    fr15,fr10\n\t"     /* sy */
+        "fmov.s  fr8,@-%[d]\n\t"
+        "fmov.s  fr10,@-%[d]\n\t"
+        "fmov.s  fr9,@-%[d]\n\t"
+        "fmov.s  fr6,@-%[d]\n\t"
+        "fmov.s  fr5,@-%[d]\n\t"
+        "fmov.s  fr4,@-%[d]\n\t"
+        "add     #24,%[d]\n\t"
+        "dt      %[n]\n\t"
+        "bf      1b\n"
+        : [s] "+r" (src), [d] "+r" (dst), [n] "+r" (n), [k] "+r" (k4)
+        :
+        : "t", "fr4", "fr5", "fr6", "fr7", "fr8", "fr9", "fr10",
+          "fr12", "fr13", "fr14", "fr15", "memory");
+}
+#ifndef OBJ_RODA_BORR
+#define OBJ_RODA_BORR 0          /* 1 = rodas em movimento com a textura de roda borrada (o usuário preferiu a animação antiga) */
+#endif
+/* UV da roda borrada: disco no plano da roda (y, z locais em torno do centro) */
+static inline void obj_uv_roda(const float *pv, const float *C0, float *u, float *v) {
+    float R = C0[1], dz = (pv[2] - C0[2]) / R, dy = (pv[1] - C0[1]) / R;
+    float d = sqrtf(dz * dz + dy * dy);
+    if(d > 0.93f) { float k = 0.70f / d; dz *= k; dy *= k; }   /* borda/banda do pneu: só borracha escura */
+    *u = 0.5f + 0.49f * dz;
+    *v = 0.5f - 0.49f * dy;
+}
+#ifndef OBJ_BRILHO
+#define OBJ_BRILHO 1                         /* brilho do sol (especular do PVR, por face) em todos os carros .obj */
+#endif
+#ifndef OBJ_REFLEXO
+#define OBJ_REFLEXO 1                        /* reflexo do céu SOMADO (2ª passada translúcida): 0 = nenhum, 1 = só o jogador, 2 = todos */
+#endif
+/* normal suave por vértice = soma das normais das faces que o tocam (o modelo é facetado;
+ * com ela o reflexo desliza contínuo pela carroceria em vez de "piscar" face a face) */
+static void obj_normais_suaves(malha_obj_t *m) {
+    if(!m->tn) return;
+    for(int i = 0; i < m->nv; i++) m->vn[i][0] = m->vn[i][1] = m->vn[i][2] = 0;
+    for(int t = 0; t < m->ntri; t++)
+        for(int v = 0; v < 3; v++) { float *n = m->vn[m->t[t][v]]; n[0] += m->tn[t][0]; n[1] += m->tn[t][1]; n[2] += m->tn[t][2]; }
+    for(int i = 0; i < m->nv; i++) {
+        float *n = m->vn[i], l = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        if(l > 1e-6f) { n[0] /= l; n[1] /= l; n[2] /= l; } else n[1] = 1;
+    }
+}
+/* REFLEXO: no quadro principal, o carro guarda a tela de cada vértice da carroceria e a
+ * coordenada do céu refletido; na lista translúcida a carroceria é redesenhada (mesmos
+ * strips, mesma profundidade, GEQUAL) com a textura do céu e alfa maior de lado (Fresnel) */
+typedef struct { const malha_obj_t *m; float xy[OBJ_NV_MAX][3]; float uva[OBJ_NV_MAX][2]; uint32_t cor[OBJ_NV_MAX]; } refl_obj_t;
+static refl_obj_t refl_obj[OBJ_REFLEXO >= 2 ? N_CARROS : 1];
+static int n_refl_obj;
+static pvr_poly_hdr_t hdr_obj_env;
+static int obj_env_ok;
+static void desenhar_reflexo_obj_tr(void) {
+    if(!n_refl_obj) return;
+    if(!obj_env_ok) {
+        /* céu "só de luz" (64x64) para SOMAR à pintura: preto embaixo (não mexe na cor),
+         * céu azul fraco com manchas de nuvem e a faixa clara do horizonte bem forte */
+        for(int y = 0; y < 64; y++)
+            for(int x = 0; x < 64; x++) {
+                float vv = y / 63.0f;
+                int r, g, b;
+                if(vv < 0.46f) {
+                    float k = vv / 0.46f;
+                    r = (int)(18 + 40 * k); g = (int)(26 + 46 * k); b = (int)(44 + 56 * k);
+                    uint32_t h = h32((uint32_t)((x >> 3) * 13 + (y >> 2) * 7) * 2654435761u);
+                    if((h & 7) < 2) { int add = 50 + (int)((h >> 4) % 40); r += add; g += add; b += add; }   /* nuvem */
+                } else if(vv < 0.53f) {
+                    float k = 1.0f - fabsf(vv - 0.495f) / 0.035f;
+                    r = g = (int)(90 + 165 * k); b = (int)(100 + 155 * k);
+                } else r = g = b = 0;
+                if(r > 255) r = 255;
+                if(g > 255) g = 255;
+                if(b > 255) b = 255;
+                tex_px[y * 64 + x] = (uint16_t)((r >> 3) << 11 | (g >> 2) << 5 | (b >> 3));
+            }
+        pvr_ptr_t te = tex_subir(64, 64);
+        pvr_poly_cxt_t cxt;
+        pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED, 64, 64, te, PVR_FILTER_BILINEAR);
+        cxt.txr.uv_clamp = PVR_UVCLAMP_UV;
+        cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
+        cxt.blend.src = PVR_BLEND_SRCALPHA; cxt.blend.dst = PVR_BLEND_ONE;       /* SOMA: a cor da pintura fica intacta */
+        cxt.gen.culling = OBJ_CULL_FRENTE; cxt.gen.fog_type = PVR_FOG_TABLE;
+        cxt.depth.comparison = PVR_DEPTHCMP_GEQUAL; cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
+        pvr_poly_compile(&hdr_obj_env, &cxt);
+        obj_env_ok = 1;
+    }
+    pvr_prim(&hdr_obj_env, sizeof(pvr_poly_hdr_t));
+    for(int r = 0; r < n_refl_obj; r++) {
+        const refl_obj_t *R = &refl_obj[r];
+        const malha_obj_t *m = R->m;
+        int k = 0;
+        for(int sI = m->spini[0]; sI < m->spini[1]; sI++) {          /* só a carroceria (parte 0) */
+            int n = m->slen[sI];
+            for(int j = 0; j < n; j++, k++) {
+                int vi = m->sv[k];
+                pvr_vertex_t *v = pvr_dr_target();
+                v->flags = j == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+                v->x = R->xy[vi][0]; v->y = R->xy[vi][1]; v->z = R->xy[vi][2];
+                v->u = R->uva[vi][0]; v->v = R->uva[vi][1];
+                v->argb = R->cor[vi]; v->oargb = 0;
+                pvr_dr_commit(v);
+            }
+            vert_quadro += n;
+        }
+    }
+    n_refl_obj = 0;
+}
+#ifndef OBJ_AO
+#define OBJ_AO 1.0f                          /* força da oclusão ambiente (0 = desligada) */
+#endif
+static float ao_tab[256];                    /* 255 -> 1,0; mais escuro conforme OBJ_AO */
+/* (N·H)^8 acima de 0,40 (como brilho_v) -> cor somada (oargb) */
+static inline uint32_t obj_brilho(float d, float k) {
+    if(d <= 0.40f) return 0;
+    d *= d; d *= d; d *= d;
+    int a = (int)(d * k);
+    if(a > 255) a = 255;
+    return (uint32_t)(a << 16 | a << 8 | a);
+}
+static void obj_marcar_cockpit(malha_obj_t *m) {
+    for(int t = 0; t < m->ntri; t++) {
+        m->ck[t] = 0;
+        if(t >= m->pini[5]) { m->ck[t] = 1; continue; }                   /* capacete/piloto */
+        if(t >= m->pini[1]) continue;                                     /* rodas */
+        float cx = 0, cy = 0, cz = 0;
+        for(int v = 0; v < 3; v++) { const float *a = m->v[m->t[t][v]]; cx += a[0]; cy += a[1]; cz += a[2]; }
+        cx /= 3; cy /= 3; cz /= 3;
+        m->ck[t] = cz < 0.95f && cz > -1.2f && fabsf(cx) < 0.42f && cy > 0.28f;
+    }
+}
 static void criar_carro_obj(void) {
     int bytes = TEXB_OBJ_TEX1 - TEXB_OBJ_TEX0;
     for(int i = 0; i < OBJ_NPINT; i++) {
@@ -6511,27 +8112,35 @@ static void criar_carro_obj(void) {
                          256, 256, t, PVR_FILTER_BILINEAR);
         cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_TABLE;
         cxt.txr.mipmap = PVR_MIPMAP_ENABLE; cxt.txr.mipmap_bias = PVR_MIPBIAS_NORMAL;
+        if(OBJ_BRILHO) cxt.gen.specular = PVR_SPECULAR_ENABLE;    /* oargb = brilho do sol somado à pintura */
         pvr_poly_compile(&hdr_obj[i], &cxt);
+        cxt.gen.shading = PVR_SHADE_FLAT;                     /* cor do último vértice de cada triângulo = luz da face */
+        cxt.gen.culling = OBJ_CULL_FRENTE; pvr_poly_compile(&hdr_obj_s[0][i], &cxt);
+        cxt.gen.culling = OBJ_CULL_FRENTE == PVR_CULLING_CW ? PVR_CULLING_CCW : PVR_CULLING_CW;
+        pvr_poly_compile(&hdr_obj_s[1][i], &cxt);
     }
-    for(int t = 0; t < OBJ_NTRI; t++) {
-        if(t >= OBJ_PARTE_INI[5]) { obj_ck_pula[t] = 1; continue; }          /* capacete */
-        if(t >= OBJ_PARTE_INI[1]) continue;                                   /* rodas */
-        float cx = 0, cy = 0, cz = 0;
-        for(int v = 0; v < 3; v++) { const float *a = OBJ_V[OBJ_T[t][v]]; cx += a[0]; cy += a[1]; cz += a[2]; }
-        cx /= 3; cy /= 3; cz /= 3;
-        obj_ck_pula[t] = cz < 0.95f && cz > -1.2f && fabsf(cx) < 0.42f && cy > 0.28f;
-    }
+    for(int i = 0; i < 256; i++) ao_tab[i] = 1.0f - OBJ_AO * (1.0f - i / 255.0f);
+#ifdef OBJ_IMPOSTOR
+    hdr_bin(&hdr_obj_imp, TEXB_OBJ_IMP, 128, 512, 1, PVR_LIST_PT_POLY, 1, 1, 0);
+#endif
+    obj_marcar_cockpit(&malha0); obj_normais_suaves(&malha0);
+#ifdef OBJ_TEM_LOD1
+    obj_marcar_cockpit(&malha1); obj_normais_suaves(&malha1);
+#endif
     obj_ok = 1;
 }
 /* equipes dos carros: o jogador (se escolheu uma) e os rivais com as outras */
 static void obj_atribuir(void) {
-    int prox = 0;
+    /* dois carros por equipe, na ordem; a equipe do jogador já tem um */
+    int usado[OBJ_NPINT] = { 0 }, k = 0;
+    if(jogador_obj > 0) usado[jogador_obj - 1] = 1;
     for(int i = 0; i < N_CARROS; i++) {
         if(i == 0) { obj_pint[0] = jogador_obj - 1; }
         else {
-            if(prox == jogador_obj - 1) prox++;
-            obj_pint[i] = prox % OBJ_NPINT;
-            prox++;
+            int voltas = 0;
+            while(usado[k % OBJ_NPINT] >= 2 + 2 * voltas) { k++; if(k % OBJ_NPINT == 0) voltas++; }
+            obj_pint[i] = k % OBJ_NPINT;
+            usado[k % OBJ_NPINT]++;
         }
         if(obj_pint[i] >= 0) {
             carro_t *c = &carros[i];
@@ -6542,7 +8151,7 @@ static void obj_atribuir(void) {
         }
     }
 }
-static void desenhar_carro_obj(const carro_t *c, const float P[3], const float R[3], const float U[3], const float Fr[3], int cockpit) {
+static void desenhar_carro_obj(const carro_t *c, const float P[3], const float R[3], const float U[3], const float Fr[3], int cockpit, const malha_obj_t *m) {
     int pint = obj_pint[c - carros];
     float M[3][3], T[3], dP[3] = { P[0] - cam_p[0], P[1] - cam_p[1], P[2] - cam_p[2] };
     const float *eixo[3] = { cam_r, cam_u, cam_f };
@@ -6563,21 +8172,82 @@ static void desenhar_carro_obj(const carro_t *c, const float P[3], const float R
     float kb = brilho * luz_base * 1.05f + 0.05f, kd = brilho * luz_dir * 1.05f, kc = 0.10f * brilho;
     float suj = c->sujeira * 0.35f;
     int borrado = c->v > 14.0f;
-    /* 1) cada vértice ÚNICO transformado e iluminado uma vez */
-    static vv_t tv[OBJ_NV];
-    int pmax = cockpit ? 5 : 6;                                  /* cockpit: sem o capacete */
-    for(int pt = 0; pt < pmax; pt++) {
+    int roda_borr = OBJ_RODA_BORR && c->v > 6.0f;            /* acima de ~22 km/h: roda borrada */
+    (void)borrado;
+    float Cl[3] = { -(dP[0] * R[0] + dP[1] * R[1] + dP[2] * R[2]), -(dP[0] * U[0] + dP[1] * U[1] + dP[2] * U[2]),
+                    -(dP[0] * Fr[0] + dP[1] * Fr[1] + dP[2] * Fr[2]) };      /* câmera no espaço do carro */
+    float brilho_molhado = 1.0f + 0.4f * (molhado > 0.2f ? molhado : 0);
+    /* brilho do sol: vetor "meio" (luz + direção da câmera) UMA vez por carro (o carro é
+     * pequeno perto da distância à câmera); por face fica só um produto escalar */
+    float Hb[3];
+    {
+        float vx = Cl[0], vy = Cl[1] - 0.4f, vz = Cl[2];
+        float iv = __frsqrt(vx * vx + vy * vy + vz * vz + 1e-6f);
+        Hb[0] = Ll[0] + vx * iv; Hb[1] = Ll[1] + vy * iv; Hb[2] = Ll[2] + vz * iv;
+        float ih = __frsqrt(Hb[0] * Hb[0] + Hb[1] * Hb[1] + Hb[2] * Hb[2] + 1e-6f);
+        Hb[0] *= ih; Hb[1] *= ih; Hb[2] *= ih;
+    }
+    float spec_k = spec_forca * brilho_molhado * 255.0f;
+    /* giro (rodas) e esterço (da frente) de cada parte */
+    static float rgc[6], rgs[6], rec[6], res[6];
+    for(int pt = 0; pt < 6; pt++) {
         float gc = 1, gs = 0, ec = 1, es = 0;
-        const float *C0 = OBJ_RODA[pt >= 1 && pt <= 4 ? pt : 0];
-        int roda = pt >= 1 && pt <= 4;
-        if(roda) {
-            float r = OBJ_RODA[pt][1];
-            float ang = borrado ? fmodf(c->s / r * 0.035f + pt * 0.4f, 2 * PI_F) : fmodf(c->s / r, 2 * PI_F);
+        if(pt >= 1 && pt <= 4) {
+            float r = m->roda[pt][1];
+            /* devagar: giro de verdade; rápido: textura de roda BORRADA girando devagar (o giro real
+             * a 60 quadros/s "congela" ou anda para trás: efeito estroboscópico) */
+            float ang = roda_borr ? fmodf(c->s / r * 0.03f + pt * 0.4f, 2 * PI_F)
+                      : borrado ? fmodf(c->s / r * 0.035f + pt * 0.4f, 2 * PI_F) : fmodf(c->s / r, 2 * PI_F);
             gc = fcos(-ang); gs = fsin(-ang);
-            if(pt <= 2) { float st = -c->volante * 0.32f; ec = fcos(st); es = fsin(st); }
+            if(pt <= 2) { float st = c->volante * 0.32f; ec = fcos(st); es = fsin(st); }   /* esterço no mesmo sentido do volante */
         }
-        for(int i = OBJ_VPARTE_INI[pt]; i < OBJ_VPARTE_INI[pt + 1]; i++) {
-            const float *a = OBJ_V[i];
+        rgc[pt] = gc; rgs[pt] = gs; rec[pt] = ec; res[pt] = es;
+    }
+    /* saída comum aos dois caminhos: x, y, z (câmera), sx, sy, 1/z (tela) e sujeira de cada vértice */
+    static float obj_o[OBJ_NV_MAX][6] __attribute__((aligned(32)));
+    static float obj_sj[OBJ_NV_MAX];
+    static vv_t tv[OBJ_NV_MAX];
+    int corta = 0;                                               /* algum vértice perto demais da câmera: precisa recortar */
+    int feito = 0;
+    /* 1a) LOTE EM ASSEMBLY: por parte, a matriz (carro x roda girada) vai para a XMTRX e cada
+     * vértice é transformado e projetado com UMA ftrv + fsrra (como o carro original) */
+    if(OBJ_ASM && OBJ_USAR_STRIPS && m->slen && !cockpit) {
+        const float k4[4] __attribute__((aligned(8))) = { ESPELHAR * FOCO * XS, -FOCO, CX * XS, CY };
+        static matrix_t ml __attribute__((aligned(32)));
+        for(int pt = 0; pt < 6; pt++) {
+            int n = m->vini[pt + 1] - m->vini[pt];
+            if(n <= 0) continue;
+            mat_load(&mt);
+            if(pt >= 1 && pt <= 4) {
+                const float *C0 = m->roda[pt];
+                float gc = rgc[pt], gs = rgs[pt], ec = rec[pt], es = res[pt];
+                float Rl[3][3] = { { ec, gs * es, gc * es }, { 0, gc, -gs }, { -es, gs * ec, gc * ec } };
+                for(int i = 0; i < 3; i++) {
+                    for(int j = 0; j < 3; j++) ml[j][i] = Rl[i][j];
+                    ml[3][i] = C0[i] - (Rl[i][0] * C0[0] + Rl[i][1] * C0[1] + Rl[i][2] * C0[2]);
+                    ml[i][3] = 0;
+                }
+                ml[3][3] = 1;
+                mat_apply(&ml);
+            }
+            obj_lote(m->v[m->vini[pt]], obj_o[m->vini[pt]], n, k4);
+        }
+        for(int i = 0; i < m->vini[6]; i++) {
+            corta |= obj_o[i][2] > -PERTO;
+            float y = m->v[i][1];
+            obj_sj[i] = y < 0.35f ? 1.0f - suj * (1.0f - y * (1.0f / 0.35f)) : 1.0f;
+        }
+        if(!corta) feito = 1;
+        else mat_load(&mt);
+    }
+    /* 1b) caminho em C (cockpit / perto da câmera): cada vértice ÚNICO transformado uma vez */
+    int pmax = cockpit ? 5 : 6;                                  /* cockpit: sem o capacete */
+    if(!feito) for(int pt = 0; pt < pmax; pt++) {
+        float gc = rgc[pt], gs = rgs[pt], ec = rec[pt], es = res[pt];
+        const float *C0 = m->roda[pt >= 1 && pt <= 4 ? pt : 0];
+        int roda = pt >= 1 && pt <= 4;
+        for(int i = m->vini[pt]; i < m->vini[pt + 1]; i++) {
+            const float *a = m->v[i];
             float x = a[0], y = a[1], z = a[2], nx = a[3], ny = a[4], nz = a[5];
             if(roda) {
                 float dx = x - C0[0], dy = y - C0[1], dz = z - C0[2];
@@ -6586,28 +8256,125 @@ static void desenhar_carro_obj(const carro_t *c, const float P[3], const float R
                 float n1 = ny * gc - nz * gs, n2 = ny * gs + nz * gc;
                 float nx2 = nx * ec + n2 * es; nz = -nx * es + n2 * ec; nx = nx2; ny = n1;
             }
-            float d = nx * Ll[0] + ny * Ll[1] + nz * Ll[2];
-            float k = kb + kd * (d > 0 ? d : 0) + kc * (ny > 0 ? ny : 0);
+            float k;
+            if(m->tn) k = 1.0f;                                  /* luz vem por face, aqui só a sujeira */
+            else {
+                float d = nx * Ll[0] + ny * Ll[1] + nz * Ll[2];
+                k = kb + kd * (d > 0 ? d : 0) + kc * (ny > 0 ? ny : 0);
+            }
             if(y < 0.35f) k *= 1.0f - suj * (1.0f - y * (1.0f / 0.35f));     /* sujeira embaixo */
             int g = (int)(limitar(k, 0, 1.0f) * 255);
             mat_trans_single3_nodiv(x, y, z);
             tv[i].x = x; tv[i].y = y; tv[i].z = z; tv[i].c = 0xFF000000 | (uint32_t)g * 0x010101u;
+            corta |= z > -PERTO;
         }
+    }
+    /* 2a) STRIPS: o carro inteiro à frente do plano próximo -> cada vértice único projetado
+     * uma vez e os strips prontos enviados; o PVR descarta as faces de costas e pinta cada
+     * triângulo com a cor do vértice que o fecha (luz da face x AO x sujeira) */
+    if(OBJ_USAR_STRIPS && m->slen && !cockpit && (feito || !corta)) {
+        if(sem_envio) { mat_load(&mat_cam); return; }
+        if(!feito)
+            for(int i = 0; i < m->vini[6]; i++) {
+                float iz = __frsqrt(tv[i].z * tv[i].z);
+                obj_o[i][3] = (CX + ESPELHAR * FOCO * tv[i].x * iz) * XS; obj_o[i][4] = CY - FOCO * tv[i].y * iz; obj_o[i][5] = iz;
+                obj_sj[i] = (tv[i].c & 0xFF) * (1.0f / 255.0f);
+            }
+        if(OBJ_REFLEXO && gravar_sombra && ESPELHAR > 0 && (OBJ_REFLEXO >= 2 || c == carros) &&
+           n_refl_obj < (int)(sizeof(refl_obj) / sizeof(refl_obj[0]))) {
+            refl_obj_t *Rf = &refl_obj[n_refl_obj++];
+            float forca = 0.95f * (1.0f - 0.45f * nuvens) * (1.0f - 0.3f * chuva) + 0.3f * molhado;
+            Rf->m = m;
+            for(int i = m->vini[0]; i < m->vini[1]; i++) {
+                const float *pv = m->v[i], *nv = m->vn[i];
+                float vx = pv[0] - Cl[0], vy = pv[1] - Cl[1], vz = pv[2] - Cl[2];
+                float iv = __frsqrt(vx * vx + vy * vy + vz * vz);
+                vx *= iv; vy *= iv; vz *= iv;
+                float nvv = nv[0] * vx + nv[1] * vy + nv[2] * vz, nd = 2.0f * nvv;
+                float rx = vx - nd * nv[0], ry = vy - nd * nv[1], rz = vz - nd * nv[2];
+                Rf->uva[i][0] = 0.5f + 0.30f * rx + 0.18f * rz; Rf->uva[i][1] = 0.5f - 0.46f * ry;
+                float f = 1.0f - limitar(-nvv, 0, 1);                  /* Fresnel: mais reflexo de lado */
+                int a = (int)(limitar((0.35f + 0.65f * f * f) * forca, 0, 1) * 255);
+                Rf->cor[i] = (uint32_t)a << 24 | 0xFFFFFF;
+                Rf->xy[i][0] = obj_o[i][3]; Rf->xy[i][1] = obj_o[i][4]; Rf->xy[i][2] = obj_o[i][5];
+            }
+        }
+        pvr_prim(&hdr_obj_s[ESPELHAR < 0][pint], sizeof(pvr_poly_hdr_t));
+        int k = 0;
+        for(int pt = 0; pt < 6; pt++) {
+            int roda = pt >= 1 && pt <= 4;
+            int brilha = OBJ_BRILHO && !roda;
+            int borr = roda && roda_borr;
+            if(roda_borr && pt == 1) pvr_prim(&hdr_roda_borr, sizeof(pvr_poly_hdr_t));
+            if(roda_borr && pt == 5) pvr_prim(&hdr_obj_s[ESPELHAR < 0][pint], sizeof(pvr_poly_hdr_t));
+            for(int sI = m->spini[pt]; sI < m->spini[pt + 1]; sI++) {
+                int n = m->slen[sI];
+                for(int j = 0; j < n; j++, k++) {
+                    int vi = m->sv[k];
+                    uint32_t cor = 0xFF000000, ob = 0;
+                    if(j >= 2 || borr) {                    /* roda borrada: cabeçalho com Gouraud, cor em todos */
+                        int t = m->st[k];
+                        float fx = m->tn[t][0], fy = m->tn[t][1], fz = m->tn[t][2];
+                        if(roda) {
+                            float n1 = fy * rgc[pt] - fz * rgs[pt], n2 = fy * rgs[pt] + fz * rgc[pt];
+                            float nx2 = fx * rec[pt] + n2 * res[pt]; fz = -fx * res[pt] + n2 * rec[pt]; fx = nx2; fy = n1;
+                        }
+                        float d = fx * Ll[0] + fy * Ll[1] + fz * Ll[2];
+                        float kf = limitar((kb + kd * (d > 0 ? d : 0) + kc * (fy > 0 ? fy : 0)) * ao_tab[m->tao[t]], 0, 1.0f);
+                        cor |= (uint32_t)(255.0f * obj_sj[vi] * kf) * 0x010101u;
+                        if(brilha) ob = obj_brilho(fx * Hb[0] + fy * Hb[1] + fz * Hb[2], spec_k);
+                    }
+                    pvr_vertex_t *v = pvr_dr_target();
+                    v->flags = j == n - 1 ? PVR_CMD_VERTEX_EOL : PVR_CMD_VERTEX;
+                    v->x = obj_o[vi][3]; v->y = obj_o[vi][4]; v->z = obj_o[vi][5];
+                    if(borr) obj_uv_roda(m->v[vi], m->roda[pt], &v->u, &v->v);
+                    else { v->u = m->suv[k][0]; v->v = m->suv[k][1]; }
+                    v->argb = cor; v->oargb = ob;
+                    pvr_dr_commit(v);
+                }
+                vert_quadro += n;
+            }
+        }
+        mat_load(&mat_cam);
+        pvr_prim(&hdr_mundo, sizeof(hdr_mundo));
+        return;
     }
     /* 2) triângulos: descarte de costas no espaço da câmera (a ordem dos cantos já vem certa) */
     pvr_prim(&hdr_obj[pint], sizeof(pvr_poly_hdr_t));
-    int tmax = cockpit ? OBJ_PARTE_INI[5] : OBJ_NTRI;
+    int tmax = cockpit ? m->pini[5] : m->ntri;
+    int pt = 0, hdr_roda = 0;
     for(int t = 0; t < tmax; t++) {
-        if(cockpit && obj_ck_pula[t]) continue;
-        const vv_t *A = &tv[OBJ_T[t][0]], *B = &tv[OBJ_T[t][1]], *Cc = &tv[OBJ_T[t][2]];
+        if(cockpit && m->ck[t]) continue;
+        {   /* rodas borradas: troca de cabeçalho ao entrar/sair das rodas */
+            int pr = 0;
+            while(pr < 5 && t >= m->pini[pr + 1]) pr++;
+            int quer = roda_borr && pr >= 1 && pr <= 4;
+            if(quer != hdr_roda) { pvr_prim(quer ? &hdr_roda_borr : &hdr_obj[pint], sizeof(pvr_poly_hdr_t)); hdr_roda = quer; }
+        }
+        const vv_t *A = &tv[m->t[t][0]], *B = &tv[m->t[t][1]], *Cc = &tv[m->t[t][2]];
         float ux = B->x - A->x, uy = B->y - A->y, uz = B->z - A->z, wx = Cc->x - A->x, wy = Cc->y - A->y, wz = Cc->z - A->z;
         float nx = uy * wz - uz * wy, ny = uz * wx - ux * wz, nz = ux * wy - uy * wx;
         if(nx * A->x + ny * A->y + nz * A->z <= 0) continue;   /* de costas (carro -> câmera inverte a orientação: z p/ frente vs -z) */
         vvt_t q[3];
         const vv_t *src[3] = { A, B, Cc };
+        float kf = 1.0f;
+        uint32_t ob = 0;
+        if(m->tn) {                                            /* luz da face (normal girada junto com a roda) */
+            while(t >= m->pini[pt + 1]) pt++;
+            float fx = m->tn[t][0], fy = m->tn[t][1], fz = m->tn[t][2];
+            if(pt >= 1 && pt <= 4) {
+                float n1 = fy * rgc[pt] - fz * rgs[pt], n2 = fy * rgs[pt] + fz * rgc[pt];
+                float nx2 = fx * rec[pt] + n2 * res[pt]; fz = -fx * res[pt] + n2 * rec[pt]; fx = nx2; fy = n1;
+            }
+            float d = fx * Ll[0] + fy * Ll[1] + fz * Ll[2];
+            kf = limitar((kb + kd * (d > 0 ? d : 0) + kc * (fy > 0 ? fy : 0)) * ao_tab[m->tao[t]], 0, 1.0f);
+            if(OBJ_BRILHO && (pt == 0 || pt == 5)) ob = obj_brilho(fx * Hb[0] + fy * Hb[1] + fz * Hb[2], spec_k);
+        }
         for(int v = 0; v < 3; v++) {
-            q[v].x = src[v]->x; q[v].y = src[v]->y; q[v].z = src[v]->z; q[v].c = src[v]->c; q[v].o = 0;
-            q[v].u = OBJ_UV[t][v][0]; q[v].v = OBJ_UV[t][v][1];
+            q[v].x = src[v]->x; q[v].y = src[v]->y; q[v].z = src[v]->z; q[v].o = ob;
+            q[v].c = m->tn ? 0xFF000000 | (uint32_t)((src[v]->c & 0xFF) * kf) * 0x010101u : src[v]->c;
+            if(hdr_roda) obj_uv_roda(m->v[m->t[t][v]], m->roda[pt], &q[v].u, &q[v].v);
+            else { q[v].u = m->uv[t][v][0]; q[v].v = m->uv[t][v][1]; }
         }
         poligono_tex(q, 3);
     }
@@ -6713,7 +8480,14 @@ static void desenhar_carro(const carro_t *c, int cockpit) {
 #endif
 #ifndef SEM_CARRO_OBJ
     if(obj_ok && obj_pint[c - carros] >= 0) {
-        desenhar_carro_obj(c, P, R, U, Fr, cockpit);
+#ifdef OBJ_IMPOSTOR
+        if(!cockpit && obj_impostor(c, P, R, Fr)) {
+            sem_envio = 0; tex_carro_ativo = 0; pular_atras = 0; modo_oculto = 2; pular_miudo = 2; spec_on = 0; pint_on = 0;
+            return;
+        }
+#endif
+        /* LOD0: jogador e rivais no nível completo; LOD1: os demais */
+        desenhar_carro_obj(c, P, R, U, Fr, cockpit, (c == carros || cockpit || (OBJ_LOD0_RIVAIS && perto && !medio)) ? &malha0 : &malha1);
         sem_envio = 0; tex_carro_ativo = 0; pular_atras = 0; modo_oculto = 2; pular_miudo = 2; spec_on = 0; pint_on = 0;
         return;
     }
@@ -9860,7 +11634,7 @@ static void criar_texturas_cenario(void) {
 #ifdef VQ_ANTIGO
     hdr_textura_mip(&hdr_grama, 64);
 #else
-    hdr_vq_mip(&hdr_grama, TEXB_GRAMA_VQ, TEXB_BRITA_VQ, 256, 0);          /* grama 256 em VQ */
+    hdr_vq_mip(&hdr_grama, TEXB_GRAMA_VQ, TEXB_BRITA_VQ, 256, 1);          /* grama 256 em VQ (aceita as sombras de volume: árvores e prédios) */
 #endif
 
     /* TORCIDA em alta (128x128 = 4 m x 6 m de rampa): 8 fileiras, gente de
@@ -10253,7 +12027,7 @@ static void criar_texturas_cenario(void) {
             if((h >> 8) % 23 == 0) v -= 50;                       /* tinta descascada */
             tex_px[y * 32 + x] = cinza565(v);
         }
-    mip_mod = 1; hdr_textura_mip(&hdr_zebra, 32); mip_mod = 0;
+    mip_mod = 1; mip_spec = ZEBRA_BRILHO; hdr_textura_mip(&hdr_zebra, 32); mip_mod = 0; mip_spec = 0;   /* especular: brilho da tinta */
     /* FOLHAGEM (64x64): tufos claros/escuros */
     for(int y = 0; y < 64; y++)
         for(int x = 0; x < 64; x++) {
@@ -10358,6 +12132,7 @@ static void criar_texturas_cenario(void) {
         cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_TABLE;
         cxt.gen.specular = PVR_SPECULAR_ENABLE;
         pvr_poly_compile(&hdr_brilho, &cxt);
+        tex_ambiente = t;                        /* também usada no reflexo dos carros .obj */
         /* TINTA (64x64 = 1 m): quase branca, leve variação, emenda de painel e rebites */
         for(int y = 0; y < 64; y++)
             for(int x = 0; x < 64; x++) {
@@ -10511,7 +12286,34 @@ static void montar_pintura(void) {
     /* número de cada garagem no piso */
     int g = 1;
     for(float s = 4045.0f; s < COMPR + 35.0f && g <= 24; s += 10.0f, g++)
+#ifdef BOX_ANTIGO
         pint_numero(s - 1.0f, -25.0f, g, 1.6f);
+#else
+        pint_numero(s - 1.0f, -20.6f, g, 1.6f);                     /* no piso, na frente da porta */
+    /* NÚMEROS nas placas azuis das garagens (branco sobre a placa, de frente para o pit lane) */
+    for(int i = 0; i < n_pitb; i++) {
+        const arq_t *a = &pitb[i];
+        float rx = a->o[2], rz = -a->o[0];                          /* direita de quem olha o prédio */
+        for(int gi = 0; gi < 2; gi++) {
+            int num = pitb_g0[i] + gi;
+            char txt[4]; int len = snprintf(txt, sizeof(txt), "%d", num);
+            float tc = -a->meio + gi * a->meio + a->meio * 0.28f, C[3];
+            arqp(a, tc, 0.04f, 3.15f, C);
+            float larg = 0.42f, alt = 0.8f;
+            for(int k = 0; k < len && n_pint < MAX_PINT; k++) {
+                int d = txt[k] - '0';
+                float off = (k - (len - 1) * 0.5f) * larg * 1.05f;
+                float cx = C[0] + rx * off, cz = C[2] + rz * off;
+                float q[4][3] = { { cx - rx * larg * 0.5f, C[1], cz - rz * larg * 0.5f }, { cx + rx * larg * 0.5f, C[1], cz + rz * larg * 0.5f },
+                                  { cx + rx * larg * 0.5f, C[1] + alt, cz + rz * larg * 0.5f }, { cx - rx * larg * 0.5f, C[1] + alt, cz - rz * larg * 0.5f } };
+                memcpy(pint_p[n_pint], q, sizeof(q));
+                float uv[4] = { d * 0.0625f + 0.002f, 0.02f, d * 0.0625f + 0.060f, 0.98f };
+                memcpy(pint_uv[n_pint], uv, 16);
+                pint_cor[n_pint++] = 0xFFFFFFFF;
+            }
+        }
+    }
+#endif
 }
 /* POSTES ACESOS no entardecer / temporal: halo somado na luminária */
 #define MAX_LUZES 16
@@ -10675,6 +12477,7 @@ static void montar_faixas(void) {
     n_faixa = 0;
     for(int q = 0; q < n_arqs && n_faixa < MAX_FAIXA; q++) {
         const arq_t *a = &arqs[q];
+        if(a->tipo == 2) continue;                          /* arquibancada principal: sem faixas penduradas */
         uint32_t h = h32((uint32_t)q * 2654435761u + 5);
         int nf = a->meio > 9.0f ? 2 : 1;
         for(int k = 0; k < nf && n_faixa < MAX_FAIXA; k++) {
@@ -11113,7 +12916,7 @@ int main(int argc, char **argv) {
             if(apertou & CONT_DPAD_RIGHT) { modo_clima = (modo_clima + 1) % N_MODOS_CLIMA; som_bip(0); }
             if(apertou & CONT_DPAD_LEFT) { modo_clima = (modo_clima + N_MODOS_CLIMA - 1) % N_MODOS_CLIMA; som_bip(0); }
 #ifndef SEM_CARRO_OBJ
-            if(obj_ok && (apertou & (CONT_DPAD_UP | CONT_DPAD_DOWN))) {    /* carro do jogador: original ou uma das 11 equipes */
+            if(obj_ok && (apertou & (CONT_DPAD_UP | CONT_DPAD_DOWN))) {    /* carro do jogador: original ou uma das equipes do .obj */
                 int nv = OBJ_NPINT + 1;
                 jogador_obj = (jogador_obj + ((apertou & CONT_DPAD_DOWN) ? 1 : nv - 1)) % nv;
                 if(jogador_obj == 0) {                     /* volta às cores originais do jogador */
@@ -11202,7 +13005,11 @@ int main(int argc, char **argv) {
                 c->t_volta += dt;
                 if(i == 0) {
 #ifdef DEMO_AUTO
+#ifdef FISICA_ANTIGA
                     ia_pilotar(c, &a, &f, &om);
+#else
+                    ia_pilotar_nova(c, &a, &f, &om);
+#endif
                     t_demo += dt;
                     if(t_demo > 9.0f) { t_demo = 0;
 #ifndef CAM_FIXA
@@ -11215,22 +13022,73 @@ int main(int argc, char **argv) {
                     else {
                         /* direcional: vira em ~0,22 s até o fim, volta rápido ao centro */
                         int volta = fabsf(eixo) < fabsf(volante_j) || eixo * volante_j < 0;
+#ifdef FISICA_ANTIGA
                         float taxa = volta ? 8.0f : 4.5f;
+#else
+                        float taxa = volta ? 8.0f : 6.5f;     /* ~0,15 s até o fim: resposta mais imediata */
+#endif
                         volante_j += limitar(eixo - volante_j, -taxa * dt, taxa * dt);
                     }
                     c->volante = volante_j;
+#ifdef FISICA_ANTIGA
                     /* rotação pedida: forte em baixa, ~0.55 rad/s em alta */
                     float ganho = limitar(30.0f / (c->v + 1.0f), 0.72f, 1.6f);
                     om = volante_j * ganho;
-                    a = acel; f = freio;
                     c->psi -= c->psi * 0.40f * dt;     /* o carro se alinha um pouco sozinho */
+#else
+                    om = volante_j;                    /* física nova: o volante vira a roda */
+#endif
+                    a = acel; f = freio;
 #endif
                 }
+#ifdef FISICA_ANTIGA
                 else ia_pilotar(c, &a, &f, &om);
                 c->acel_in = a;
                 fisica(c, a, f, om, dt);
+#else
+                else ia_pilotar_nova(c, &a, &f, &om);
+                c->acel_in = a;
+#ifdef DEMO_AUTO
+                fisica_nova(c, a, f, om, dt, 1.0f);
+#else
+                fisica_nova(c, a, f, om, dt, i == 0 ? FN_ESTAB : 1.0f);
+#endif
+#endif
             }
+#ifdef FISICA_ANTIGA
             colisoes();
+#else
+            colisoes_novas();
+#endif
+#ifdef DIAG_FN10
+            {   /* log de 10 Hz do carro 0 */
+                static int q10;
+                if(++q10 >= 6) {
+                    q10 = 0;
+                    carro_t *e = &carros[0];
+                    const fatia_t *ff = fatia_em(e->s);
+                    printf("D s=%.0f x=%.1f v=%.0f vl=%.0f c=%.1f psi=%.2f w=%.1f r=%.2f d=%.3f vol=%.2f f=%d\n",
+                           e->s, e->x, e->v * 3.6f, ff->vlim * 3.6f, ff->curva * 1000.0f, e->psi, e->w, e->r, e->delta, e->volante, e->fora);
+                }
+            }
+#endif
+#ifdef DIAG_FN
+            {   /* diagnóstico da física nova: a cada 2 s, estado do jogador e rodopios/saídas da IA */
+                static int qd; static float tmax_psi[N_CARROS]; static int fora_n[N_CARROS];
+                for(int i = 0; i < N_CARROS; i++) {
+                    if(fabsf(carros[i].psi) > tmax_psi[i]) tmax_psi[i] = fabsf(carros[i].psi);
+                    if(carros[i].fora) fora_n[i]++;
+                }
+                if(++qd >= 120) {
+                    qd = 0;
+                    int gir = 0, fo = 0; float pm = 0;
+                    for(int i = 0; i < N_CARROS; i++) { if(tmax_psi[i] > 0.6f) gir++; if(fora_n[i] > 0) fo++; if(tmax_psi[i] > pm) pm = tmax_psi[i]; tmax_psi[i] = 0; fora_n[i] = 0; }
+                    carro_t *e = &carros[0];
+                    printf("FN s=%.0f v=%.0f psi=%.2f w=%.2f r=%.2f volta=%d t=%.1f melhor=%.2f | giros=%d fora=%d psimax=%.2f\n",
+                           e->s, e->v * 3.6f, e->psi, e->w, e->r, e->volta, e->t_volta, e->melhor, gir, fo, pm);
+                }
+            }
+#endif
             for(int i = 0; i < N_CARROS; i++) soltar_fumaca(&carros[i], quadro_n);
             replay_gravar();
         }
@@ -11531,7 +13389,7 @@ int main(int argc, char **argv) {
         desenhar_terreno(dist_visao + 40.0f);
         PF(2);
         desenhar_pista();
-        desenhar_zebra_dentes();
+        if(!ZEBRA_ALTA) desenhar_zebra_dentes();        /* a zebra elevada já tem o chanfro */
         desenhar_saias();
         desenhar_marcas();
         desenhar_largada();
@@ -11591,6 +13449,10 @@ int main(int argc, char **argv) {
         pvr_list_finish();
         pvr_list_begin(PVR_LIST_PT_POLY);     /* recorte: árvores e faixas */
         desenhar_arvores_tr();
+        desenhar_tufos_pt();
+#ifdef OBJ_IMPOSTOR
+        desenhar_impostores_pt();
+#endif
         desenhar_faixas_tr();
 #ifdef PREVIA_COCKPIT
         if(0) {
@@ -11700,6 +13562,9 @@ int main(int argc, char **argv) {
         desenhar_marcas_grama_tr();
         desenhar_agua_zebra_tr();
         desenhar_reflexo_tr();
+#ifndef SEM_CARRO_OBJ
+        desenhar_reflexo_obj_tr();
+#endif
         desenhar_relevo_tr();
         desenhar_luzes_tr();
         desenhar_janelas_tr();
@@ -11750,8 +13615,8 @@ int main(int argc, char **argv) {
         if(titulo && obj_ok) {
             char tc[40];
             if(jogador_obj == 0) snprintf(tc, sizeof(tc), "CARRO: CLASSIC GT  (CIMA/BAIXO)");
-            else snprintf(tc, sizeof(tc), "CARRO: EQUIPE %02d  (CIMA/BAIXO)", jogador_obj);
-            hud_caixa(170, 318, 300, 26, 0x90101418);
+            else snprintf(tc, sizeof(tc), "CARRO: %s  (CIMA/BAIXO)", OBJ_NOME[jogador_obj - 1]);
+            hud_caixa(140, 318, 360, 26, 0x90101418);
             hud_texto(320, 324, 0.85f, 0xFFFFD840, tc, 1);
         }
 #endif

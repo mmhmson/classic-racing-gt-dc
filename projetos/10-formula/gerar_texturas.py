@@ -795,6 +795,87 @@ def relevo_de(img, K=9.0, n=None):
     return out.tobytes()
 
 
+def tufo():
+    """capim da beira da pista (64x32 ARGB): folhas finas subindo do chão, alturas e tons variados"""
+    r = np.random.RandomState(17)
+    img = np.zeros((32, 64, 4), np.float32)
+    for _ in range(170):
+        x0 = r.rand() * 64
+        alt = 8 + r.rand() * 22
+        inc = (r.rand() - 0.5) * 0.5
+        tom = 0.7 + 0.5 * r.rand()
+        cor = np.array([70, 118, 46]) * tom
+        for y in range(int(alt)):
+            yy = 31 - y
+            x = int(x0 + inc * y) % 64
+            k = 0.75 + 0.35 * (y / alt)                       # ponta mais clara
+            img[yy, x, :3] = np.clip(cor * k, 0, 255); img[yy, x, 3] = 255
+            if y < alt * 0.4:                                  # folha mais larga embaixo
+                img[yy, (x + 1) % 64, :3] = np.clip(cor * k * 0.85, 0, 255); img[yy, (x + 1) % 64, 3] = 255
+    a = img[..., 3] > 0                                       # borda: cor vizinha nos transparentes
+    from scipy import ndimage as nd
+    _, (iy, ix) = nd.distance_transform_edt(~a, return_indices=True)
+    img[..., :3] = img[..., :3][iy, ix]
+    return img
+
+
+def assentos(N=128):
+    """arquibancada principal (128x128 = 8 m x 8 fileiras): cadeiras azuis com encosto,
+    degrau de concreto, sombra embaixo do assento, corredor de escada e torcida esparsa"""
+    r = np.random.RandomState(23)
+    img = np.zeros((N, N, 3), np.float32)
+    PELE = [(232, 184, 150), (198, 138, 100), (138, 90, 60), (240, 204, 170)]
+    ROUPA = [(240, 240, 240), (230, 200, 40), (40, 150, 70), (210, 50, 50), (30, 30, 34), (60, 110, 200), (240, 140, 30)]
+    for fil in range(8):
+        y0 = fil * 16
+        img[y0:y0 + 5] = (176, 178, 182)                       # piso (degrau) de concreto
+        img[y0 + 4] = (150, 152, 156)                           # quina do degrau
+        img[y0 + 5:y0 + 13] = (30, 86, 168)                     # encostos azuis
+        img[y0 + 13:y0 + 16] = (60, 64, 72)                     # sombra sob o assento / espelho do degrau
+        for x0 in range(0, N, 8):                               # cadeira de 0,5 m
+            tom = 0.86 + 0.24 * r.rand()
+            img[y0 + 5:y0 + 13, x0:x0 + 7] = np.clip(np.array([30, 86, 168]) * tom, 0, 255)
+            img[y0 + 5, x0:x0 + 7] = np.clip(np.array([70, 130, 210]) * tom, 0, 255)   # borda de cima clara
+            img[y0 + 5:y0 + 13, x0 + 7] = (18, 50, 104)        # vão entre cadeiras
+            if 12 <= x0 < N and r.rand() < 0.28:                # torcedor sentado
+                c = np.array(ROUPA[r.randint(len(ROUPA))], np.float32)
+                img[y0 + 7:y0 + 13, x0 + 1:x0 + 6] = c
+                img[y0 + 7:y0 + 13, x0 + 1] = c * 0.75
+                pele = PELE[r.randint(len(PELE))]
+                img[y0 + 3:y0 + 7, x0 + 2:x0 + 5] = pele
+                if r.rand() < 0.5: img[y0 + 3, x0 + 2:x0 + 5] = (40, 30, 24)   # cabelo
+    img[:, 0:10] = (168, 170, 174)                              # corredor de escada
+    for y in range(0, N, 8): img[y:y + 2, 0:10] = (132, 134, 138)
+    img[:, 0] = img[:, 9] = (205, 208, 212)                     # corrimão
+    return img
+
+
+def porta_boxe(N=64):
+    """porta de enrolar (64x64 = uma garagem): lâminas horizontais cinza, guia lateral,
+    borracha embaixo, um pouco de sujeira de baixo para cima"""
+    r = np.random.RandomState(31)
+    y, x = np.mgrid[0:N, 0:N]
+    v = 168 + (r.rand(N, N) - 0.5) * 6
+    v -= 18 * ((y % 4) == 3)                                 # junta entre lâminas
+    v += 8 * ((y % 4) == 0)                                  # brilho em cima de cada lâmina
+    v -= np.clip((y - 44) * 0.9, 0, 30)                      # sujeira embaixo
+    v[:, :2] = 120; v[:, -2:] = 120                          # guias laterais
+    v[-3:, :] = 60                                           # borracha
+    img = np.stack([v, v * 1.01, v * 1.03], -1)
+    return np.clip(img, 0, 255)
+
+
+def chapa_azul(N=32):
+    """chapa metálica ondulada azul-acinzentada (32x32 = 2 m): nervuras verticais com luz e sombra"""
+    x = np.arange(N)
+    onda = np.cos(x / N * 2 * np.pi * 8)                     # 8 nervuras em 2 m
+    base = np.array([132, 156, 196], np.float32)
+    lin = base[None, :] * (0.88 + 0.12 * onda[:, None])
+    img = np.repeat(lin[None, :, :], N, 0)
+    img[::16] *= 0.86                                        # emenda horizontal das chapas
+    return np.clip(img, 0, 255)
+
+
 def zebra_relevo():
     """zebra 64x64 (u: atravessa a zebra, v: ao longo): 4 lombadas por
     pedaço e a borda chanfrada"""
@@ -850,6 +931,12 @@ def main():
     c256 = concreto(256); junta("concreto_vq", textura_vq_mip(c256)); mostra("concreto256", c256)
     junta("relevo_concreto", relevo_de(c256.reshape(128, 2, 128, 2, 3).mean((1, 3)), K=7.0))
     junta("relevo_zebra", zebra_relevo())
+    junta("relevo_brita", relevo_de(b256.reshape(128, 2, 128, 2, 3).mean((1, 3)), K=11.0))   # pedrinhas em relevo
+    junta("relevo_grama", relevo_de(g256.reshape(128, 2, 128, 2, 3).mean((1, 3)), K=6.0))    # capim em relevo
+    tf = tufo(); junta("tufo", para4444(tf).tobytes()); mostra("tufo", tf)
+    asn = assentos(); junta("assentos_vq", textura_vq_mip(asn)); mostra("assentos", asn)
+    pb = porta_boxe(); junta("porta_vq", textura_vq_mip(pb)); mostra("porta", pb)
+    ca = chapa_azul(); junta("chapa_vq", textura_vq_mip(ca)); mostra("chapa", ca)
     junta("fim_vq", bytes(32))
     fx = faixas(); junta("faixas", para4444(fx).tobytes()); mostra("faixas", fx)
     nm = nuvens_mov(); junta("nuvens_mov", para4444(nm).tobytes()); mostra("nuvens_mov", nm)
@@ -881,10 +968,13 @@ def main():
         junta("volante" + suf, volante.vq_1555(vimg, v1)[0]); mostra("volante" + suf, np.dstack([vimg, v1 * 255.0]))
         junta("cockpit" + suf, volante.vq_1555(cimg, c1)[0]); mostra("cockpit" + suf, np.dstack([cimg, c1 * 255.0]))
     tn = teto_nuvens(); junta("teto_nuvens", para4444(tn).tobytes()); mostra("teto_nuvens", tn)
-    if os.path.isfile(os.path.join(AQUI, "modelo_obj", "Car.obj")):   # modelo .obj de terceiros (opcional, fora do git)
-        import conv_obj                           # pinturas do carro .obj, VQ com mipmap
+    import conv_obj                               # modelo .obj de terceiros (opcional, fora do git)
+    if conv_obj.disponivel():                     # pinturas do carro .obj, VQ com mipmap
         for k, d in enumerate(conv_obj.obj_texturas(textura_vq_mip)):
             junta(f"obj_tex{k}", d)
+        if conv_obj.fonte() == "f1":              # impostores dos rivais distantes (16 ângulos x pintura)
+            imp = conv_obj.obj_impostores()
+            junta("obj_imp", para4444(imp).tobytes()); mostra("obj_imp", imp)
     open(os.path.join(AQUI, "texturas.bin"), "wb").write(b"".join(partes))
     with open(os.path.join(AQUI, "texturas.h"), "w", encoding="utf-8") as f:
         f.write("/* gerado por gerar_texturas.py: posição de cada textura em texturas.bin */\n")

@@ -60,8 +60,9 @@ que segue a **GPL v2** (derivado do doomgeneric).
 - Céu, texturas, carros, cockpit e sons do jogo são **gerados por código** neste repositório.
   Equipes rivais com as cores de 1999 e marcas **fictícias** (sem logos reais). Sem marcas
   da SEGA.
-- Um modelo opcional de carro em `.obj` (de terceiros) **não está no repositório**; sem ele
-  o jogo usa o carro original automaticamente.
+- Modelos opcionais de carro em `.obj` (de terceiros) **não estão no repositório**
+  (`projetos/10-formula/modelo_obj/` ou `projetos/10-formula/modelos_novos/modelo f1/`, com as
+  pinturas e um `equipes.txt` com os nomes); sem eles o jogo usa o carro original automaticamente.
 - **Doom:** o código do jogo é o **doomgeneric** (GPL v2) e os dados são do **Freedoom**
   (BSD) — **não incluídos**: baixe-os das fontes originais. Os arquivos do port em
   `ports/doom-dc/` derivam do doomgeneric e seguem a **GPL v2**.
