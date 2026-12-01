@@ -36,7 +36,12 @@ def _equipes_f1():
         if out: return out
     if not os.path.isdir(PASTA_F1): return []
     ids = sorted(f[4:-8] for f in os.listdir(PASTA_F1) if f.startswith("tex_") and f.endswith("_256.png"))
-    return [(e, f"EQUIPE {k + 1:02d}") for k, e in enumerate(ids)]
+    return [(e, NOMES_FICTICIOS[k] if k < len(NOMES_FICTICIOS) else f"EQUIPE {k + 1:02d}") for k, e in enumerate(ids)]
+
+
+# nomes FICTÍCIOS (só inspirados nas equipes de 1999/2000), na ordem alfabética dos arquivos
+# das pinturas; usados quando não há equipes.txt
+NOMES_FICTICIOS = ["ROSSO CORSA R399", "GROVE GW22", "HORNET GP H199", "WOKING MK-14", "JAGUATIRICA R1", "HIGHLAND HS3"]
 
 
 F1_EQUIPES = _equipes_f1()
