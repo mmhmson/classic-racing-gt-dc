@@ -3883,7 +3883,7 @@ static void arq_barra(const arq_t *a, float tt, float o0, float y0, float o1, fl
     poligono(q, 4);
 }
 static void desenhar_arq_principal(const arq_t *a) {
-    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_PORTA_VQ, 128, 1); assentos_ok = 1; }
+    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_TITULO_ARTE, 128, 1); assentos_ok = 1; }
     float d2 = dist2_cam(a->f);
     int longe = d2 > 170.0f * 170.0f, perto = d2 < 110.0f * 110.0f;
     const uint32_t BRANCO = 0xFFE9ECEE, CINZA = 0xFFC4C8CC, VIDRO = 0xFF2C3E50, ESCURO = 0xFF3A3F46;
@@ -4004,7 +4004,7 @@ static void arq_compacta_preparar(arq_t *a) {
 }
 static void desenhar_arq_compacta(arq_t *a) {
     if(a->tipo != 3) arq_compacta_preparar(a);
-    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_PORTA_VQ, 128, 1); assentos_ok = 1; }
+    if(!assentos_ok) { hdr_vq_mip(&hdr_assentos, TEXB_ASSENTOS_VQ, TEXB_TITULO_ARTE, 128, 1); assentos_ok = 1; }
     float d2 = dist2_cam(a->f);
     int longe = d2 > 170.0f * 170.0f, perto = d2 < 110.0f * 110.0f;
     const uint32_t BRANCO = 0xFFE9ECEE, CINZA = 0xFFC4C8CC, CONC = 0xFFB4B6B4, ESCURO = 0xFF3A3F46;
@@ -7377,6 +7377,9 @@ static void desenhar_sombras_mv(void) {
     static const float CONT[10][2] = { { -0.86f, 2.95f }, { 0.86f, 2.95f }, { 0.86f, 2.55f }, { 0.76f, 0.55f }, { 0.76f, -1.25f },
                                        { 0.52f, -2.50f }, { -0.52f, -2.50f }, { -0.76f, -1.25f }, { -0.76f, 0.55f }, { -0.86f, 2.55f } };
     static const float RODA[4][3] = { { -0.82f, 1.62f, 0.66f }, { 0.82f, 1.62f, 0.66f }, { -0.80f, -1.55f, 0.70f }, { 0.80f, -1.55f, 0.70f } };
+#ifndef MV_CARROS
+    mv_n = 0;          /* sombra dos carros por VOLUME desligada: fica só a mancha borrada (o usuário preferiu) */
+#endif
     for(int c = 0; c < mv_n; c++) {
         const float *P = mv_P[c], *R = mv_R[c], *Fr = mv_F[c];
         if(dist2_cam(P) > 70.0f * 70.0f) continue;
@@ -7874,11 +7877,52 @@ static malha_obj_t malha0 = { OBJ_NTRI, OBJ_NV, OBJ_PARTE_INI, OBJ_VPARTE_INI, O
 static uint8_t obj_ck1[OBJ1_NTRI];
 static float obj_vn1[OBJ1_NV][3];
 static malha_obj_t malha1 = { OBJ1_NTRI, OBJ1_NV, OBJ1_PARTE_INI, OBJ1_VPARTE_INI, OBJ1_V, OBJ_TN(OBJ1), OBJ1_T, OBJ1_UV, OBJ1_RODA, obj_ck1, OBJ_STRIPS(OBJ1), OBJ_TAO(OBJ1), obj_vn1 };
-#define OBJ_NV_MAX (OBJ_NV > OBJ1_NV ? OBJ_NV : OBJ1_NV)
+#define OBJ_NV_MAX0 (OBJ_NV > OBJ1_NV ? OBJ_NV : OBJ1_NV)
 #else
 #define malha1 malha0
-#define OBJ_NV_MAX OBJ_NV
+#define OBJ_NV_MAX0 OBJ_NV
 #endif
+/* MALHAS EXTRAS: equipes com carro próprio (carros de outras épocas/categorias), até 3 (B, C, D) */
+#define OBJ_MAIOR(a, b) ((a) > (b) ? (a) : (b))
+#define MALHA_EXTRA(px, nome)                                                                        static uint8_t nome##_ck0[px##_NTRI], nome##_ck1[px##1_NTRI];                                    static float nome##_vn0[px##_NV][3], nome##_vn1[px##1_NV][3];                                    static malha_obj_t nome##_0 = { px##_NTRI, px##_NV, px##_PARTE_INI, px##_VPARTE_INI, px##_V, OBJ_TN(px), px##_T, px##_UV, px##_RODA, nome##_ck0, OBJ_STRIPS(px), OBJ_TAO(px), nome##_vn0 };     static malha_obj_t nome##_1 = { px##1_NTRI, px##1_NV, px##1_PARTE_INI, px##1_VPARTE_INI, px##1_V, OBJ_TN(px##1), px##1_T, px##1_UV, px##1_RODA, nome##_ck1, OBJ_STRIPS(px##1), OBJ_TAO(px##1), nome##_vn1 };
+#ifdef OBJ_TEM_MOD2
+MALHA_EXTRA(OBJB, mx_b)
+#define NV_B OBJ_MAIOR(OBJB_NV, OBJB1_NV)
+#else
+#define NV_B 0
+#endif
+#ifdef OBJ_TEM_MOD3
+MALHA_EXTRA(OBJC, mx_c)
+#define NV_C OBJ_MAIOR(OBJC_NV, OBJC1_NV)
+#else
+#define NV_C 0
+#endif
+#ifdef OBJ_TEM_MOD4
+MALHA_EXTRA(OBJD, mx_d)
+#define NV_D OBJ_MAIOR(OBJD_NV, OBJD1_NV)
+#else
+#define NV_D 0
+#endif
+#define OBJ_NV_MAX OBJ_MAIOR(OBJ_MAIOR(OBJ_NV_MAX0, NV_B), OBJ_MAIOR(NV_C, NV_D))
+/* [malha extra 0..3][0 = completo, 1 = simples] (0 = base) */
+static malha_obj_t *obj_malhas[4][2] = {
+    { 0, 0 },
+#ifdef OBJ_TEM_MOD2
+    { &mx_b_0, &mx_b_1 },
+#else
+    { 0, 0 },
+#endif
+#ifdef OBJ_TEM_MOD3
+    { &mx_c_0, &mx_c_1 },
+#else
+    { 0, 0 },
+#endif
+#ifdef OBJ_TEM_MOD4
+    { &mx_d_0, &mx_d_1 },
+#else
+    { 0, 0 },
+#endif
+};
 #ifndef OBJ_LOD0_RIVAIS
 #define OBJ_LOD0_RIVAIS 1                   /* rivais mais perto no LOD0 (com strips custa ~2 fps no Flycast; 0 = todos no LOD1) */
 #endif
@@ -8127,6 +8171,9 @@ static void criar_carro_obj(void) {
 #ifdef OBJ_TEM_LOD1
     obj_marcar_cockpit(&malha1); obj_normais_suaves(&malha1);
 #endif
+    for(int k = 1; k < 4; k++)
+        for(int l = 0; l < 2; l++)
+            if(obj_malhas[k][l]) { obj_marcar_cockpit(obj_malhas[k][l]); obj_normais_suaves(obj_malhas[k][l]); }
     obj_ok = 1;
 }
 /* equipes dos carros: o jogador (se escolheu uma) e os rivais com as outras */
@@ -8487,7 +8534,17 @@ static void desenhar_carro(const carro_t *c, int cockpit) {
         }
 #endif
         /* LOD0: jogador e rivais no nível completo; LOD1: os demais */
-        desenhar_carro_obj(c, P, R, U, Fr, cockpit, (c == carros || cockpit || (OBJ_LOD0_RIVAIS && perto && !medio)) ? &malha0 : &malha1);
+        {
+            int lod0 = c == carros || cockpit || (OBJ_LOD0_RIVAIS && perto && !medio);
+            const malha_obj_t *mm = lod0 ? &malha0 : &malha1;
+#ifdef OBJ_TEM_MOD2
+            {   /* equipe com carro próprio */
+                int k = OBJ_MOD[obj_pint[c - carros]];
+                if(k && obj_malhas[k][0]) mm = obj_malhas[k][lod0 ? 0 : 1];
+            }
+#endif
+            desenhar_carro_obj(c, P, R, U, Fr, cockpit, mm);
+        }
         sem_envio = 0; tex_carro_ativo = 0; pular_atras = 0; modo_oculto = 2; pular_miudo = 2; spec_on = 0; pint_on = 0;
         return;
     }
@@ -9448,12 +9505,12 @@ static void teto_tr(void) {
     return;
 #endif
     if(!teto_ok) {
-        mip_4444 = 1;
-        memcpy(tex_px, tex_bin + TEXB_TETO_NUVENS, 256 * 256 * 2);
-        pvr_ptr_t t = tex_subir_mip(256);
-        mip_4444 = 0;
+        /* VQ-4444 com mipmap (antes 4444 cru: ~170 KB de VRAM; agora ~24 KB) */
+        int bytes = TEXB_TETO_FIM - TEXB_TETO_NUVENS;
+        pvr_ptr_t t = pvr_mem_malloc(bytes);
+        pvr_txr_load(tex_bin + TEXB_TETO_NUVENS, t, bytes);
         pvr_poly_cxt_t cxt;
-        pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED, 256, 256, t, PVR_FILTER_BILINEAR);
+        pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED | PVR_TXRFMT_VQ_ENABLE, 256, 256, t, PVR_FILTER_BILINEAR);
         cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_DISABLE;
         cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
         cxt.txr.mipmap = PVR_MIPMAP_ENABLE; cxt.txr.mipmap_bias = PVR_MIPBIAS_NORMAL;
@@ -11333,7 +11390,7 @@ static void desenhar_hud_novo(const carro_t *eu, int posicao, int cockpit, const
 
 /* ---------------- REPLAY: os últimos segundos gravados e mostrados com câmeras de TV ---------------- */
 #define RP_HZ 30
-#define RP_N (RP_HZ * 26)
+#define RP_N (RP_HZ * 31)                 /* 31 s: o replay da pausa mostra os últimos 30 */
 #define RP_TAM ((int)offsetof(carro_t, cores))
 static uint8_t rp_buf[RP_N][N_CARROS][RP_TAM] __attribute__((aligned(32)));
 static int rp_cab, rp_qtd, rp_div, rp_ini, rp_len;
@@ -11445,6 +11502,276 @@ static void desenhar_titulo(float t, int modo_clima_atual) {
     if(((int)(t * 1.6f)) & 1) hud_texto(320, 398, 1.7f, 0xFFFFFFFF, "APERTE START", 1);
     hud_texto(320, 452, 0.7f, 0xFF9098A0, "FEITO PARA DREAMCAST  -  TRACADO: OPENSTREETMAP (ODBL)", 1);
 }
+/* ======================================================================== */
+/* TELA DE TÍTULO E MENU (arte de pôster gerada no PC: gerar_titulo.py)      */
+/*  tela 0: arte + logo + "APERTE START"                                    */
+/*  tela 1: menu limpo à esquerda (CORRIDA / CARRO / CLIMA / CAMERA /       */
+/*          DETALHE), cima/baixo escolhe, esquerda/direita muda, A começa   */
+/* ======================================================================== */
+static pvr_poly_hdr_t hdr_tit_arte, hdr_tit_logo, hdr_tit_fonte;
+static int tit_ok;
+#ifndef TIT_TELA_INI
+#define TIT_TELA_INI 0
+#endif
+static int tit_tela = TIT_TELA_INI, tit_item;   /* tela 0/1; item selecionado */
+static float tit_t_tela, tit_sel_y;          /* tempo na tela atual; barra de seleção (animada) */
+static void tit_criar(void) {
+    pvr_poly_cxt_t cxt;
+    int b = TEXB_TITULO_LOGO - TEXB_TITULO_ARTE;
+    pvr_ptr_t t = pvr_mem_malloc(b);
+    if(!t) return;
+    pvr_txr_load(tex_bin + TEXB_TITULO_ARTE, t, b);
+    pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_RGB565 | PVR_TXRFMT_TWIDDLED | PVR_TXRFMT_VQ_ENABLE, 1024, 1024, t, PVR_FILTER_BILINEAR);
+    cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_DISABLE;
+    cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
+    pvr_poly_compile(&hdr_tit_arte, &cxt);
+    b = TEXB_TITULO_FONTE - TEXB_TITULO_LOGO;
+    t = pvr_mem_malloc(b);
+    if(!t) return;
+    pvr_txr_load(tex_bin + TEXB_TITULO_LOGO, t, b);
+    pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED | PVR_TXRFMT_VQ_ENABLE, 512, 512, t, PVR_FILTER_BILINEAR);
+    cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_DISABLE;
+    cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
+    pvr_poly_compile(&hdr_tit_logo, &cxt);
+    b = TEXB_TITULO_FIM - TEXB_TITULO_FONTE;
+    t = pvr_mem_malloc(b);
+    if(!t) return;
+    pvr_txr_load(tex_bin + TEXB_TITULO_FONTE, t, b);
+    pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB4444 | PVR_TXRFMT_TWIDDLED | PVR_TXRFMT_VQ_ENABLE, 256, 256, t, PVR_FILTER_BILINEAR);
+    cxt.gen.culling = PVR_CULLING_NONE; cxt.gen.fog_type = PVR_FOG_DISABLE;
+    cxt.txr.env = PVR_TXRENV_MODULATEALPHA;
+    pvr_poly_compile(&hdr_tit_fonte, &cxt);
+    tit_ok = 1;
+}
+/* texto com a fonte do menu (proporcional); esc 1 = 26 px de corpo */
+static float tit_largura(const char *s, float esc) {
+    float w = 0;
+    for(; *s; s++) { int c = (uint8_t)*s; if(c >= 'a' && c <= 'z') c -= 32; if(c < 32 || c > 95) c = '?'; w += FONTE_MENU_LARG[c - 32] * esc; }
+    return w;
+}
+static void tit_texto(float x, float y, float esc, uint32_t cor, const char *s, int alinha, float z) {
+    if(alinha == 1) x -= tit_largura(s, esc) * 0.5f;
+    else if(alinha == 2) x -= tit_largura(s, esc);
+    pvr_prim(&hdr_tit_fonte, sizeof(hdr_tit_fonte));
+    for(; *s; s++) {
+        int c = (uint8_t)*s;
+        if(c >= 'a' && c <= 'z') c -= 32;
+        if(c < 32 || c > 95) c = '?';
+        int k = c - 32;
+        if(c != ' ') {
+            float u0 = (k & 7) / 8.0f, v0 = (k >> 3) / 8.0f;
+            /* só a parte da célula com a letra (1..30 px): sem vazar a vizinha no filtro/VQ */
+            hud_quad_tex(x, y + 2.5f * esc, x + 32 * esc, y + 31.5f * esc, u0 + 0.5f / 256, v0 + 2.5f / 256, u0 + 31.5f / 256, v0 + 31.5f / 256, z, cor);
+        }
+        x += FONTE_MENU_LARG[k] * esc;
+    }
+}
+static void tit_ret(float x, float y, float w, float h, uint32_t c0, uint32_t c1, float z) {   /* degradê horizontal */
+    pvr_prim(&hdr_tr2d, sizeof(hdr_tr2d));
+    enviar_2d(x, y + h, z, c0, 0); enviar_2d(x, y, z, c0, 0);
+    enviar_2d(x + w, y + h, z, c1, 0); enviar_2d(x + w, y, z, c1, 1);
+}
+#define TIT_N_ITENS 5
+static const char *const TIT_ITENS[TIT_N_ITENS] = { "CORRIDA", "CARRO", "CLIMA", "CAMERA", "DETALHE" };
+static void tit_valor(int item, char *v, size_t n, int camera_ini) {
+    switch(item) {
+        case 0: snprintf(v, n, "INTERLAGOS"); break;
+        case 1:
+#ifndef SEM_CARRO_OBJ
+            if(obj_ok && jogador_obj > 0) { snprintf(v, n, "%s", OBJ_NOME[jogador_obj - 1]); break; }
+#endif
+            snprintf(v, n, "CLASSIC GT"); break;
+        case 2: snprintf(v, n, "%s", NOME_MODO[modo_clima]); break;
+        case 3: { static const char *const C[6] = { "ATRAS", "COCKPIT", "TV", "BICO", "FIXA", "ASA DIANTEIRA" }; snprintf(v, n, "%s", C[camera_ini % 6]); } break;
+        default: snprintf(v, n, "%s", detalhe_alto ? "ALTO" : "NORMAL"); break;
+    }
+}
+static void desenhar_titulo_novo(float dt, int camera_ini) {
+    static int tentou;
+    if(!tit_ok && !tentou) { tentou = 1; tit_criar(); }
+    if(!tit_ok) { desenhar_titulo(tit_t_tela, modo_clima); tit_t_tela += dt; return; }   /* sem memória: título antigo */
+    tit_t_tela += dt;
+    float t = tit_t_tela;
+    /* ARTE de fundo, com um "zoom" lento (Ken Burns) */
+    float k = 1.0f + 0.03f * (0.5f + 0.5f * sinf(t * 0.25f));
+    float du = 0.5f * (1 - 1 / k), dv = 0.375f * (1 - 1 / k);
+    pvr_prim(&hdr_tit_arte, sizeof(hdr_tit_arte));
+    hud_quad_tex(0, 0, 640, 480, du, dv, 1.0f - du, 0.75f - dv, 100.2f, 0xFFFFFFFF);
+    if(tit_tela == 0) {
+        /* LOGO entra deslizando; "APERTE START" pulsando numa faixa limpa embaixo */
+        float e = limitar(t / 0.6f, 0, 1); e = 1 - (1 - e) * (1 - e) * (1 - e);
+        float lx = -320 + 340 * e;
+        pvr_prim(&hdr_tit_logo, sizeof(hdr_tit_logo));
+        hud_quad_tex(lx, 14, lx + 330, 14 + 165, 0, 0, 1, 0.5f, 103.0f, 0xFFFFFFFF);
+        tit_ret(0, 392, 640, 46, 0x00081C40, 0xC0081C40, 101.0f);
+        tit_ret(0, 392, 640, 2, 0x00FFD21E, 0xFFFFD21E, 101.5f);
+        uint32_t a = (uint32_t)(150 + 105 * (0.5f + 0.5f * sinf(t * 4.0f))) << 24;
+        tit_texto(612, 400, 0.9f, a | 0xFFFFFF, "APERTE START", 2, 104.0f);
+        tit_texto(320, 457, 0.42f, 0xB0E8EEF4, "FEITO PARA DREAMCAST   -   TRACADO: OPENSTREETMAP (ODBL)", 1, 104.0f);
+        return;
+    }
+    /* MENU: painel escuro à esquerda (degradê para a direita), logo menor em cima */
+    float e = limitar(t / 0.35f, 0, 1); e = 1 - (1 - e) * (1 - e);
+    float px = -330 + 330 * e;
+    tit_ret(px, 0, 300, 480, 0xE6081C40, 0xD0081C40, 101.0f);
+    tit_ret(px + 300, 0, 90, 480, 0xD0081C40, 0x00081C40, 101.0f);
+    tit_ret(px + 298, 0, 2, 480, 0x60FFD21E, 0x60FFD21E, 101.2f);
+    pvr_prim(&hdr_tit_logo, sizeof(hdr_tit_logo));
+    hud_quad_tex(px + 18, 18, px + 18 + 250, 18 + 125, 0, 0, 1, 0.5f, 103.0f, 0xFFFFFFFF);
+    /* itens */
+    const float y0 = 180, dy = 50;
+    float alvo = y0 + tit_item * dy;
+    tit_sel_y += (alvo - tit_sel_y) * limitar(dt * 14.0f, 0, 1);
+    if(tit_sel_y < y0 - 5 || tit_sel_y > y0 + dy * TIT_N_ITENS) tit_sel_y = alvo;
+    tit_ret(px + 18, tit_sel_y - 4, 4, 42, 0xFFFFD21E, 0xFFFFD21E, 102.5f);                 /* marcador amarelo */
+    tit_ret(px + 22, tit_sel_y - 4, 340, 42, 0x60FFFFFF, 0x00FFFFFF, 102.0f);               /* realce translúcido */
+    for(int i = 0; i < TIT_N_ITENS; i++) {
+        float y = y0 + i * dy;
+        int sel = i == tit_item;
+        uint32_t cr = sel ? 0xFFFFFFFF : 0xB0C8D4E0;
+        tit_texto(px + 34, y - 2, 0.52f, sel ? 0xFFFFD21E : 0x90A8B8C8, TIT_ITENS[i], 0, 104.0f);
+        char v[40];
+        tit_valor(i, v, sizeof(v), camera_ini);
+        if(i == 0) {
+            tit_texto(px + 34, y + 13, 0.74f, cr, "INICIAR CORRIDA", 0, 104.0f);
+        } else {
+            tit_texto(px + 34, y + 13, 0.74f, cr, v, 0, 104.0f);
+            if(sel) {                                                    /* setas animadas */
+                float b = 3.0f * sinf(t * 6.0f);
+                tit_texto(px + 252 - b, y + 12, 0.8f, 0xFFFFD21E, "<", 2, 104.0f);
+                tit_texto(px + 262 + b, y + 12, 0.8f, 0xFFFFD21E, ">", 0, 104.0f);
+            }
+        }
+    }
+    /* dicas embaixo */
+    tit_ret(0, 446, 640, 34, 0xC0040E22, 0xC0040E22, 101.5f);
+    tit_texto(320, 455, 0.44f, 0xC0E8EEF4, "CIMA/BAIXO: ESCOLHER    ESQ/DIR: MUDAR    A: CONFIRMAR    B: VOLTAR", 1, 104.0f);   /* (escala abaixo) */
+}
+/* entrada do título/menu; devolve 1 quando a corrida deve começar */
+static int titulo_entrada(uint32_t apertou, int *camera_ini) {
+    if(tit_tela == 0) {
+        if(apertou & (CONT_START | CONT_A)) { tit_tela = 1; tit_t_tela = 0; tit_item = 0; som_ui(3); }
+        return 0;
+    }
+    if(apertou & CONT_B) { tit_tela = 0; tit_t_tela = 0; som_ui(4); return 0; }
+    if(apertou & CONT_DPAD_UP) { tit_item = (tit_item + TIT_N_ITENS - 1) % TIT_N_ITENS; som_ui(1); }
+    if(apertou & CONT_DPAD_DOWN) { tit_item = (tit_item + 1) % TIT_N_ITENS; som_ui(1); }
+    int d = (apertou & CONT_DPAD_RIGHT) ? 1 : (apertou & CONT_DPAD_LEFT) ? -1 : 0;
+    if(d) {
+        switch(tit_item) {
+            case 1:
+#ifndef SEM_CARRO_OBJ
+                if(obj_ok) {
+                    int nv = OBJ_NPINT + 1;
+                    jogador_obj = (jogador_obj + d + nv) % nv;
+                    if(jogador_obj == 0) {
+                        const pintura_t *pp = &PINTURAS[0];
+                        carros[0].cores[C_PRINC] = pp->princ; carros[0].cores[C_SEC] = pp->sec; carros[0].cores[C_TERC] = pp->terc;
+                        carros[0].cores[C_NARIZ] = pp->nariz; carros[0].cores[C_MOTOR] = pp->motor; carros[0].cores[C_ASA] = pp->asa;
+                    }
+                    obj_atribuir();
+                }
+#endif
+                break;
+            case 2: modo_clima = (modo_clima + d + N_MODOS_CLIMA) % N_MODOS_CLIMA; break;
+            case 3: *camera_ini = (*camera_ini + d + 6) % 6; break;
+            case 4: detalhe_alto ^= 1; break;
+            default: break;
+        }
+        som_ui(2);
+    }
+    if((apertou & (CONT_A | CONT_START)) && tit_item == 0) { som_ui(3); return 1; }
+    if(apertou & CONT_START) { som_ui(3); return 1; }
+    return 0;
+}
+
+/* ======================================================================== */
+/* MENU DE PAUSA (START na corrida): volumes, câmera, replay e menu inicial */
+/* ======================================================================== */
+static int vol_jogo = 8, vol_mus = 7;        /* 0..10 */
+static int mus_escolha;                      /* 0 = aleatória, 1..3 = faixa */
+static int faixa_corrida(void) {             /* qual faixa tocar ao largar */
+    if(mus_escolha) return mus_escolha;
+    return 1 + (int)(timer_us_gettime64() % 3);
+}
+static int pausa, pausa_item;
+static float pausa_t, pausa_sel_y;
+#define PAUSA_N 7
+static const char *const PAUSA_ITENS[PAUSA_N] = { "CONTINUAR", "CARROS E AMBIENTE", "MUSICA", "FAIXA", "CAMERA", "REPLAY", "MENU INICIAL" };
+static void aplicar_volumes(int titulo) {
+    som_volume_jogo(vol_jogo / 10.0f);
+    som_musica_volume((titulo ? 0.65f : 0.42f) * vol_mus / 7.0f);
+}
+static void barra_volume(float x, float y, int v, int sel) {
+    for(int i = 0; i < 10; i++) {
+        uint32_t c = i < v ? (sel ? 0xFFFFD21E : 0xFFE8EEF4) : 0x50FFFFFF;
+        float h = 8 + i * 1.4f;
+        tit_ret(x + i * 13, y + 22 - h, 9, h, c, c, 104.0f);
+    }
+}
+static void desenhar_pausa(float dt, int camera_atual) {
+    static int tentou;
+    if(!tit_ok && !tentou) { tentou = 1; tit_criar(); }
+    if(!tit_ok) return;
+    pausa_t += dt;
+    float e = limitar(pausa_t / 0.25f, 0, 1); e = 1 - (1 - e) * (1 - e);
+    tit_ret(0, 0, 640, 480, (uint32_t)(e * 110) << 24 | 0x040E22, (uint32_t)(e * 110) << 24 | 0x040E22, 100.6f);   /* escurece a corrida */
+    float px = 120, pw = 400, py = 60 - 20 * (1 - e);
+    tit_ret(px, py, pw, 398, 0xE6081C40, 0xE6081C40, 101.0f);
+    tit_ret(px, py, pw, 3, 0xFFFFD21E, 0xFFFFD21E, 101.5f);
+    tit_texto(320, py + 14, 0.9f, 0xFFFFFFFF, "PAUSA", 1, 104.0f);
+    const float y0 = py + 58, dy = 42;
+    float alvo = y0 + pausa_item * dy;
+    pausa_sel_y += (alvo - pausa_sel_y) * limitar(dt * 16.0f, 0, 1);
+    if(pausa_sel_y < y0 - 5 || pausa_sel_y > y0 + dy * PAUSA_N) pausa_sel_y = alvo;
+    tit_ret(px + 12, pausa_sel_y - 6, 4, 36, 0xFFFFD21E, 0xFFFFD21E, 102.5f);
+    tit_ret(px + 16, pausa_sel_y - 6, pw - 28, 36, 0x50FFFFFF, 0x00FFFFFF, 102.0f);
+    for(int i = 0; i < PAUSA_N; i++) {
+        float y = y0 + i * dy;
+        int sel = i == pausa_item;
+        uint32_t c = sel ? 0xFFFFFFFF : 0xB0C8D4E0;
+        tit_texto(px + 28, y, 0.66f, c, PAUSA_ITENS[i], 0, 104.0f);
+        if(i == 1) barra_volume(px + 248, y - 1, vol_jogo, sel);
+        else if(i == 2) barra_volume(px + 248, y - 1, vol_mus, sel);
+        else if(i == 3) {
+            static const char *const M[4] = { "ALEATORIA", "FAIXA 1", "FAIXA 2", "FAIXA 3" };
+            tit_texto(px + pw - 24, y, 0.66f, sel ? 0xFFFFD21E : c, M[mus_escolha], 2, 104.0f);
+        }
+        else if(i == 4) {
+            static const char *const C[6] = { "ATRAS", "COCKPIT", "TV", "BICO", "FIXA", "ASA DIANT." };
+            tit_texto(px + pw - 24, y, 0.66f, sel ? 0xFFFFD21E : c, C[camera_atual % 6], 2, 104.0f);
+        }
+        else if(i == 5) tit_texto(px + pw - 24, y + 2, 0.5f, c, "ULTIMOS 30 S", 2, 104.0f);
+    }
+    tit_texto(320, py + 372, 0.42f, 0xC0E8EEF4, "CIMA/BAIXO   ESQ/DIR: AJUSTAR   A: OK   START: VOLTAR", 1, 104.0f);
+}
+/* devolve: 0 nada, 1 continuar, 2 replay, 3 menu inicial */
+static int pausa_entrada(uint32_t apertou, int *camera) {
+    if(apertou & (CONT_START | CONT_B)) { som_ui(4); return 1; }
+    if(apertou & CONT_DPAD_UP) { pausa_item = (pausa_item + PAUSA_N - 1) % PAUSA_N; som_ui(1); }
+    if(apertou & CONT_DPAD_DOWN) { pausa_item = (pausa_item + 1) % PAUSA_N; som_ui(1); }
+    int d = (apertou & CONT_DPAD_RIGHT) ? 1 : (apertou & CONT_DPAD_LEFT) ? -1 : 0;
+    if(d) {
+        if(pausa_item == 1) { vol_jogo = vol_jogo + d < 0 ? 0 : vol_jogo + d > 10 ? 10 : vol_jogo + d; aplicar_volumes(0); som_ui(2); }
+        else if(pausa_item == 2) { vol_mus = vol_mus + d < 0 ? 0 : vol_mus + d > 10 ? 10 : vol_mus + d; aplicar_volumes(0); som_ui(2); }
+        else if(pausa_item == 3) {                       /* troca a música na hora */
+            mus_escolha = (mus_escolha + d + 4) % 4;
+            som_musica_modo(mus_escolha);
+            som_musica(faixa_corrida());
+            som_ui(2);
+        }
+        else if(pausa_item == 4) { *camera = (*camera + d + 6) % 6; som_ui(2); }
+    }
+    if(apertou & CONT_A) {
+        if(pausa_item == 0) { som_ui(3); return 1; }
+        if(pausa_item == 3) { mus_escolha = (mus_escolha + 1) % 4; som_musica_modo(mus_escolha); som_musica(faixa_corrida()); som_ui(2); }
+        if(pausa_item == 4) { *camera = (*camera + 1) % 6; som_ui(2); }
+        if(pausa_item == 5) { som_ui(3); return 2; }
+        if(pausa_item == 6) { som_ui(3); return 3; }
+    }
+    return 0;
+}
+
 static void fmt_tempo(char *s, size_t n, float t) {
     if(t <= 0) snprintf(s, n, "-:--.--");
     else snprintf(s, n, "%d:%05.2f", (int)t / 60, (double)fmodf(t, 60));
@@ -12878,7 +13205,9 @@ int main(int argc, char **argv) {
 #endif
     float t_titulo = 0, t_replay = 0;
     int cam_antes = camera, volta_ant = -1;
-    float aviso_clima = 0, aviso_det = 0;
+    float aviso_clima = 0, aviso_det = 0, aviso_cam = 0;
+    /* CÂMERAS: 0 atrás do carro, 1 cockpit, 2 TV (acima do capacete), 3 bico, 4 fixa perto, 5 asa dianteira */
+    static const char *const NOME_CAM[6] = { "ATRAS", "COCKPIT", "TV", "BICO", "FIXA", "ASA DIANTEIRA" };
     int espelho_pronto = 0;
     const float dt = 1.0f / 60.0f;
 
@@ -12911,39 +13240,60 @@ int main(int argc, char **argv) {
         uint32_t apertou = b & ~botoes_ant;
         botoes_ant = b;
         if(titulo) {
-            /* título: START começa, esquerda/direita escolhem o clima */
+            /* título e menu (titulo_entrada): o menu escolhe carro, clima, câmera e detalhe */
             t_titulo += 1.0f / 60.0f;
-            if(apertou & CONT_DPAD_RIGHT) { modo_clima = (modo_clima + 1) % N_MODOS_CLIMA; som_bip(0); }
-            if(apertou & CONT_DPAD_LEFT) { modo_clima = (modo_clima + N_MODOS_CLIMA - 1) % N_MODOS_CLIMA; som_bip(0); }
-#ifndef SEM_CARRO_OBJ
-            if(obj_ok && (apertou & (CONT_DPAD_UP | CONT_DPAD_DOWN))) {    /* carro do jogador: original ou uma das equipes do .obj */
-                int nv = OBJ_NPINT + 1;
-                jogador_obj = (jogador_obj + ((apertou & CONT_DPAD_DOWN) ? 1 : nv - 1)) % nv;
-                if(jogador_obj == 0) {                     /* volta às cores originais do jogador */
-                    const pintura_t *pp = &PINTURAS[0];
-                    carros[0].cores[C_PRINC] = pp->princ; carros[0].cores[C_SEC] = pp->sec; carros[0].cores[C_TERC] = pp->terc;
-                    carros[0].cores[C_NARIZ] = pp->nariz; carros[0].cores[C_MOTOR] = pp->motor; carros[0].cores[C_ASA] = pp->asa;
-                }
-                obj_atribuir();
-                som_bip(0);
-            }
-#endif
+            int comecar = titulo_entrada(apertou, &cam_antes);
 #ifdef DEMO_AUTO
-            if(t_titulo > 7.0f) apertou |= CONT_START;
+            if(t_titulo > 7.0f) comecar = 1;
 #endif
-            if(apertou & CONT_START) { titulo = 0; camera = cam_antes; som_bip(1); }
+            if(comecar) { titulo = 0; camera = cam_antes; som_bip(1); }
             apertou = 0;
         } else if(replay_on) {
             if(apertou & (CONT_A | CONT_B | CONT_START)) { replay_fim(); camera = cam_antes; }
+            apertou = 0;
+        } else if(pausa) {
+            int r = pausa_entrada(apertou, &camera);
+            if(r == 1) { pausa = 0; som_jogo_mudo(0); }
+            else if(r == 2) {                                   /* replay dos últimos 30 s */
+                pausa = 0; som_jogo_mudo(0);
+                if(replay_iniciar(30.0f)) { cam_antes = camera; camera = 0; t_replay = 0; aviso_volta = 0; }
+            } else if(r == 3) {                                 /* volta ao menu inicial: corrida nova */
+                pausa = 0; titulo = 1; tit_tela = 1; tit_t_tela = 0; tit_item = 0; t_titulo = 0;
+                cam_antes = camera;
+                iniciar_carros();
+#ifndef SEM_CARRO_OBJ
+                if(obj_ok) obj_atribuir();
+#endif
+                largada = 3.5f; rp_qtd = 0; volta_ant = -1;
+            }
+            apertou = 0;
+        } else if(apertou & CONT_START) {
+            pausa = 1; pausa_item = 0; pausa_t = 0; som_ui(3); som_jogo_mudo(1);   /* pausa: só a música */
             apertou = 0;
         } else if(apertou & CONT_DPAD_DOWN) {
             if(replay_iniciar(20.0f)) { cam_antes = camera; camera = 0; t_replay = 0; aviso_volta = 0; }
             apertou = 0;
         }
+#ifdef PAUSA_TESTE
+        { static int q; if(!titulo && ++q == 420) { pausa = 1; pausa_item = 3; pausa_t = 0; } }
+#endif
         if(titulo) camera = 0;
-        if(apertou & CONT_Y) camera ^= 1;
+        {   /* MÚSICA: uma no menu, as outras duas se revezam na corrida */
+            static int mus_titulo = -1;
+            if(titulo != mus_titulo) {
+                mus_titulo = titulo;
+                if(titulo) som_musica(0);
+                else { som_musica_modo(mus_escolha); som_musica(faixa_corrida()); }
+                som_jogo_mudo(titulo);
+                aplicar_volumes(titulo);
+            }
+        }
+#ifdef DIAG_MUS
+        { static int q; if(++q % 120 == 0) { int fx; unsigned l, t; som_musica_estado(&fx, &l, &t); printf("MUS faixa=%d lidas=%u tocadas=%u titulo=%d\n", fx, l, t, titulo); } }
+#endif
+        if(apertou & CONT_Y) { camera = (camera + 1) % 6; aviso_cam = 1.5f; aviso_clima = aviso_det = 0; som_bip(0); }
         if(apertou & CONT_X) { modo_clima = (modo_clima + 1) % N_MODOS_CLIMA; aviso_clima = 2.0f; aviso_det = 0; som_bip(0); }
-        if(apertou & CONT_START) { detalhe_alto ^= 1; aviso_det = 2.0f; aviso_clima = 0; som_bip(0); }
+        /* (START agora abre o menu de pausa; o detalhe fica no menu inicial) */
 
         /* QUADROS QUE ATRASAM: a física roda em passos fixos de 1/60 s; se o
          * desenho de um quadro demorou 2 (ou 3) vblanks, rodamos 2 (ou 3)
@@ -12965,6 +13315,7 @@ int main(int argc, char **argv) {
         }
         const float dt_quadro = dt * n_passos;
         if(aviso_det > 0) aviso_det -= dt_quadro;
+        if(aviso_cam > 0) aviso_cam -= dt_quadro;
 #ifdef TESTE_LENTO
         thd_sleep(20);                  /* teste: força quadros de ~30 fps */
 #endif
@@ -12978,9 +13329,9 @@ int main(int argc, char **argv) {
             luzes_acesas = largada > 0 ? (int)((3.5f - largada) / 0.6f) + 1 : 0;
             if(luzes_acesas > 5) luzes_acesas = 5;
             if(luzes_acesas > ant) som_bip(0);
-            if(largada > 0 && largada - dt <= 0) som_bip(1);
+            if(largada > 0 && largada - dt <= 0) { som_bip(1); som_torcida_vibra(1.0f); }   /* largada: a torcida explode */
         }
-        if(titulo || replay_on) { }               /* título / replay: a corrida fica parada */
+        if(titulo || replay_on || pausa) { }      /* título / replay / pausa: a corrida fica parada */
         else if(largada > 0) largada -= dt;
         else {
             /* VÁCUO: atrás de outro carro (até 45 m, mesma linha) o ar já vem
@@ -13013,7 +13364,7 @@ int main(int argc, char **argv) {
                     t_demo += dt;
                     if(t_demo > 9.0f) { t_demo = 0;
 #ifndef CAM_FIXA
-                        camera ^= 1;
+                        camera = (camera + 1) % 6;      /* demonstração: passa por todas as câmeras */
 #endif
                     }
 #else
@@ -13120,7 +13471,7 @@ int main(int argc, char **argv) {
             float sm = j->s;
             som_chuva(chuva * (1.0f + 0.6f * pesada), molhado * (1.0f + 0.4f * pesada) * limitar(j->v / 50.0f, 0, 1));
             som_torcida((sm > 3950.0f || sm < 40.0f || (sm > 360.0f && sm < 490.0f)) ? 1.0f : 0.15f);
-            if(batida_jogador > 0) { som_batida(batida_jogador); batida_jogador = 0; }
+            if(batida_jogador > 0) { som_batida(batida_jogador); if(batida_jogador > 0.5f) som_torcida_vibra(0.6f); batida_jogador = 0; }
             som_atualizar();
         }
         }   /* ======== fim dos passos de física ======== */
@@ -13137,6 +13488,7 @@ int main(int argc, char **argv) {
                 if(replay_iniciar(20.0f)) { cam_antes = camera; camera = 0; t_replay = 0; aviso_volta = 0; }
 #endif
             }
+            if(carros[0].volta >= 1) som_torcida_vibra(0.9f);        /* passou na linha */
             volta_ant = carros[0].volta;
         }
 #ifdef REPLAY_TESTE
@@ -13148,13 +13500,25 @@ int main(int argc, char **argv) {
 #endif
         carro_t *eu = &carros[0];
         int vert_espelho = 0;
-        if(camera == 0) espelho_pronto = 0;
+        if(camera != 1) espelho_pronto = 0;
 
         /* ---------------- retrovisor (render-to-texture) ---------------- */
         vert_quadro = 0;
         PF(9);                       /* entrada + física + som */
         pvr_wait_ready();
         PF(0);                       /* esperando o PowerVR */
+        if(titulo) {
+            /* TÍTULO / MENU: só a arte e o menu (a pista só é desenhada depois de escolher correr) */
+            pvr_scene_begin();
+            pvr_list_begin(PVR_LIST_OP_POLY);
+            pvr_list_finish();
+            pvr_list_begin(PVR_LIST_TR_POLY);
+            desenhar_titulo_novo(dt_quadro, cam_antes);
+            pvr_list_finish();
+            pvr_scene_finish();
+            quadros++;
+            continue;
+        }
 
         /* atualizado a cada 2 quadros (30 Hz basta num espelho): a textura
          * guarda a imagem anterior no quadro em que não renderizamos */
@@ -13214,7 +13578,7 @@ int main(int argc, char **argv) {
             }
         }
 #ifndef SEM_REFLEXO
-        else if((quadro_n % 3) == 1 && molhado > 0.30f && camera == 0) {
+        else if((quadro_n % 3) == 1 && molhado > 0.30f && (camera == 0 || camera == 4)) {
             /* REFLEXO: a câmera do quadro anterior espelhada no plano da pista
              * (desenha céu e carros; a imagem sai de cabeça para baixo) */
             const fatia_t *fe = fatia_em(eu->s);
@@ -13244,7 +13608,7 @@ int main(int argc, char **argv) {
             refl_ativo = 1;
         }
 #endif
-        if(molhado < 0.25f || camera != 0) refl_ativo = 0;
+        if(molhado < 0.25f || (camera != 0 && camera != 4)) refl_ativo = 0;
         PF(1);                       /* retrovisor */
 
         /* ---------------- câmera ---------------- */
@@ -13271,7 +13635,7 @@ int main(int argc, char **argv) {
             ponto_pista(eu->s + 12.0f, eu->x * 0.7f, alvo, 0, 0);
             pos[1] += 2.4f - 0.35f * kv + trep * 0.5f * ondas; alvo[1] += 0.9f;
             camera_olhar(pos, alvo);
-            FOCO = 400.0f - 80.0f * kv; PERTO = 0.5f;
+            FOCO = 400.0f - 40.0f * kv; PERTO = 0.5f;
 #ifdef CAM_ORBITA
             {   /* teste: câmera girando em volta do carro do jogador */
                 float P[3], R[3], U[3], Fr[3];
@@ -13325,6 +13689,40 @@ int main(int argc, char **argv) {
                 camera_olhar(pos, alvo);
             }
 #endif
+        } else if(camera >= 2) {
+            /* câmeras presas ao carro (o carro é desenhado inteiro; o que fica atrás da lente é recortado) */
+            float P[3], R[3], U[3], Fr[3];
+            base_carro(eu, P, R, U, Fr);
+            float pos[3], alvo[3];
+            float tr2 = trep * ondas * 0.6f;        /* tremor mais contido (mais natural) */
+            /* SENSAÇÃO DE VELOCIDADE: vibração fina e rápida (chassi duro em alta), que cresce
+             * de ~120 km/h para cima; mais forte nas câmeras baixas (bico, asa) */
+            float vib_k = limitar((eu->v - 33.0f) / 50.0f, 0, 1) * (camera == 5 ? 1.0f : camera == 3 ? 0.8f : camera == 2 ? 0.55f : 0.35f);
+            float vib_u = vib_k * 0.010f * (sinf(tq * 97.0f) * 0.6f + sinf(tq * 151.0f) * 0.4f);
+            float vib_r = vib_k * 0.006f * sinf(tq * 113.0f + 1.3f);
+            for(int e = 0; e < 3; e++) {
+                if(camera == 2) {           /* TV: a câmera de TV da época, no topo da entrada de ar, logo acima do capacete */
+                    pos[e] = P[e] - Fr[e] * 0.12f + U[e] * (1.10f + tr2 * 0.5f);
+                    alvo[e] = pos[e] + Fr[e] * 10.0f - U[e] * 0.62f;
+                } else if(camera == 3) {    /* BICO: em cima do bico, olhando para a frente (o cockpit fica atrás da lente) */
+                    pos[e] = P[e] + Fr[e] * 1.25f + U[e] * (0.98f + tr2 * 0.4f);
+                    alvo[e] = pos[e] + Fr[e] * 10.0f - U[e] * 0.85f;
+                } else if(camera == 5) {    /* ASA DIANTEIRA: na ponta do bico, rente à asa, sem as rodas */
+                    pos[e] = P[e] + Fr[e] * 2.58f + U[e] * (0.42f + tr2 * 0.3f);
+                    alvo[e] = pos[e] + Fr[e] * 10.0f - U[e] * 0.30f;
+                } else {                    /* FIXA: atrás e bem acima, em diagonal de cima para baixo */
+                    pos[e] = P[e] - Fr[e] * 5.0f + U[e] * (2.35f + tr2 * 0.3f);
+                    alvo[e] = P[e] + Fr[e] * 2.6f + U[e] * 0.45f;
+                }
+                pos[e] += U[e] * vib_u + R[e] * vib_r;
+                alvo[e] += U[e] * vib_u * 0.5f;
+            }
+            camera_olhar(pos, alvo);
+            /* sensação de velocidade: o campo de visão abre só um pouco em alta (antes abria demais) */
+            if(camera == 2) { FOCO = 300.0f - 22.0f * kv; PERTO = 0.10f; }
+            else if(camera == 3) { FOCO = 300.0f - 22.0f * kv; PERTO = 0.05f; }
+            else if(camera == 5) { FOCO = 330.0f - 22.0f * kv; PERTO = 0.05f; }
+            else { FOCO = 380.0f - 28.0f * kv; PERTO = 0.25f; }
         } else {
             /* cockpit: olho do piloto, olhando para onde o carro aponta */
             float P[3], R[3], U[3], Fr[3];
@@ -13355,11 +13753,11 @@ int main(int argc, char **argv) {
                 }
             }
             camera_olhar(pos, alvo);
-            FOCO = 270.0f - 35.0f * kv; PERTO = 0.04f;
+            FOCO = 270.0f - 20.0f * kv; PERTO = 0.04f;
 #endif
         }
 
-        float s_vis = camera == 0 ? eu->s - 7.5f : eu->s, dist_vis = dist_visao;
+        float s_vis = camera == 0 ? eu->s - 7.5f : camera == 4 ? eu->s - 5.0f : eu->s, dist_vis = dist_visao;
         int sent_vis = 1;
         if(titulo) {
             /* título: a câmera gira devagar em volta do carro no grid */
@@ -13479,6 +13877,11 @@ int main(int argc, char **argv) {
             float a = carros[i].volta * COMPR + carros[i].s, m = eu->volta * COMPR + eu->s;
             if(a > m) posicao++;
         }
+        {   /* ultrapassagem: a torcida vibra (se não estiver no título/replay) */
+            static int pos_ant = 99;
+            if(!titulo && !replay_on && largada <= 0 && posicao < pos_ant && pos_ant != 99) som_torcida_vibra(0.75f);
+            pos_ant = posicao;
+        }
         fmt_tempo(tv, sizeof(tv), eu->t_volta);
         fmt_tempo(tm, sizeof(tm), eu->melhor);
         snprintf(l1, sizeof(l1), "POS %d/%d  VOLTA %d  %s", posicao, N_CARROS, eu->volta < 0 ? 1 : eu->volta + 1, tv);
@@ -13541,6 +13944,7 @@ int main(int argc, char **argv) {
         else if(largada > -1.0f) snprintf(l1, sizeof(l1), "VAI!");
         else if(aviso_clima > 0) snprintf(l1, sizeof(l1), "CLIMA: %s", NOME_MODO[modo_clima]);
         else if(aviso_det > 0) snprintf(l1, sizeof(l1), "DETALHE: %s", detalhe_alto ? "ALTO" : "NORMAL");
+        else if(aviso_cam > 0) snprintf(l1, sizeof(l1), "CAMERA: %s", NOME_CAM[camera]);
         else l1[0] = 0;
         if(largada > -1.0f && largada <= 0) largada -= dt_quadro;
         painel_texto(&txt_centro, l1, NULL, 1);
@@ -13608,20 +14012,12 @@ int main(int argc, char **argv) {
         faixa_escura(0, 6, 640, 58);
         painel_desenhar(&txt_topo, 16, 6, 0xFFFFFFFF);
         painel_desenhar(&txt_baixo, 64, camera == 1 ? 66 : 440, 0xFFFFE070);
-        if(l1[0] && (largada > -1.0f || aviso_clima > 0 || aviso_det > 0)) painel_desenhar(&txt_centro, 192, 200, 0xFFFFFFFF);
+        if(l1[0] && (largada > -1.0f || aviso_clima > 0 || aviso_det > 0 || aviso_cam > 0)) painel_desenhar(&txt_centro, 192, 200, 0xFFFFFFFF);
 #else
-        if(titulo) desenhar_titulo(t_titulo, modo_clima);
-#ifndef SEM_CARRO_OBJ
-        if(titulo && obj_ok) {
-            char tc[40];
-            if(jogador_obj == 0) snprintf(tc, sizeof(tc), "CARRO: CLASSIC GT  (CIMA/BAIXO)");
-            else snprintf(tc, sizeof(tc), "CARRO: %s  (CIMA/BAIXO)", OBJ_NOME[jogador_obj - 1]);
-            hud_caixa(140, 318, 360, 26, 0x90101418);
-            hud_texto(320, 324, 0.85f, 0xFFFFD840, tc, 1);
-        }
-#endif
+        if(titulo) desenhar_titulo_novo(dt_quadro, cam_antes);
         else if(replay_on) desenhar_hud_replay(eu, t_replay);
-        else desenhar_hud_novo(eu, posicao, camera == 1, (largada > -1.0f || aviso_clima > 0 || aviso_det > 0) ? l1 : "", largada, fps);
+        else if(pausa) { desenhar_hud_novo(eu, posicao, camera == 1, "", largada, fps); desenhar_pausa(dt_quadro, camera); }
+        else desenhar_hud_novo(eu, posicao, camera == 1, (largada > -1.0f || aviso_clima > 0 || aviso_det > 0 || aviso_cam > 0) ? l1 : "", largada, fps);
 #if defined(PERFIL) || defined(DIAG_CEN) || defined(DIAG_CARRO) || defined(DIAG_LOD) || defined(DIAG_SOM)
         painel_desenhar(&txt_baixo, 64, 96, 0xFFFFE070);       /* diagnóstico */
 #endif

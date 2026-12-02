@@ -32,6 +32,68 @@
 
 #include "som.h"
 
+/* ======================================================================== */
+/* MÚSICA: arquivos PCM crus (estéreo, 16 bits, 22050 Hz) no CD, em /cd/.   */
+/* Uma thread lê do CD para um anel de ~3 s; a síntese mistura o anel com o  */
+/* som do jogo. Os arquivos são do usuário e ficam FORA do git (pasta cd/).  */
+/* ======================================================================== */
+#define MUS_N      65536                  /* amostras estéreo no anel (potência de 2) */
+#define MUS_BLOCO  8192                   /* lido do CD por vez (32 KB) */
+static int16_t mus_anel[MUS_N * 2] __attribute__((aligned(32)));
+static volatile uint32_t mus_w, mus_r;    /* escrita (thread) e leitura (síntese), contadores livres */
+static volatile int mus_pedido = -1, mus_atual = -1, mus_limpar;
+static volatile float mus_vol = 0.55f;
+static float mus_g;                       /* volume suavizado (fade) */
+static volatile int jogo_mudo = 1;        /* 1 = menu/carregando: motores/torcida/pneus mudos (começa mudo) */
+static float jogo_g = 0.0f;
+static volatile int mus_modo;             /* corrida: 0 = aleatória, 1..3 = repete essa faixa */
+static volatile float jogo_vol = 1.0f;    /* volume dos carros e do ambiente (menu de pausa) */
+/* SONS DE INTERFACE (fora do mudo do jogo): 1 mover, 2 mudar valor, 3 confirmar, 4 voltar */
+static volatile int pedido_ui;
+static float ui_fase, ui_inc, ui_dinc, ui_env, ui_t;
+/* 0 = menu (repete); 1, 2, 3 = corrida, em sequência (1 -> 2 -> 3 -> 1) */
+static const char *const MUS_ARQ[4] = { "/cd/musica3_menu.raw", "/cd/musica1_corrida.raw", "/cd/musica2_corrida.raw", "/cd/musica3_menu.raw" };
+static void *mus_thread(void *p) {
+    (void)p;
+    file_t f = -1;
+    int faixa = -1;
+    static int16_t tmp[MUS_BLOCO * 2] __attribute__((aligned(32)));
+    for(;;) {
+        int ped = mus_pedido;
+        if(ped != faixa) {                                  /* troca de faixa */
+            if(f >= 0) { fs_close(f); f = -1; }
+            faixa = ped;
+            mus_limpar = 1;
+            while(mus_limpar) thd_sleep(5);                  /* a síntese esvazia o anel */
+            if(faixa >= 0) f = fs_open(MUS_ARQ[faixa], O_RDONLY);
+            mus_atual = (f >= 0) ? faixa : -1;
+        }
+        if(f < 0) { thd_sleep(50); continue; }
+        if(MUS_N - (mus_w - mus_r) < MUS_BLOCO) { thd_sleep(20); continue; }
+        int lido = fs_read(f, tmp, sizeof(tmp));
+        if(lido <= 0) {                                     /* fim: menu repete; corrida passa para a outra */
+            if(faixa == 0) fs_seek(f, 0, SEEK_SET);
+            else if(mus_modo) fs_seek(f, 0, SEEK_SET);                    /* faixa escolhida: repete */
+            else { int n = 1 + (int)(timer_us_gettime64() % 3); if(n == faixa) n = n % 3 + 1; mus_pedido = n; }   /* aleatória */
+            continue;
+        }
+        int n = lido / 4;
+        for(int i = 0; i < n; i++) {
+            uint32_t k = (mus_w + i) & (MUS_N - 1);
+            mus_anel[2 * k] = tmp[2 * i]; mus_anel[2 * k + 1] = tmp[2 * i + 1];
+        }
+        mus_w += n;
+    }
+    return NULL;
+}
+void som_musica(int faixa) { mus_pedido = faixa; }
+void som_jogo_mudo(int m) { jogo_mudo = m; }
+void som_musica_modo(int m) { mus_modo = m; }
+void som_ui(int tipo) { pedido_ui = tipo; }
+void som_volume_jogo(float v) { jogo_vol = v; }
+void som_musica_volume(float v) { mus_vol = v; }
+void som_musica_estado(int *faixa, unsigned *lidas, unsigned *tocadas) { *faixa = mus_atual; *lidas = mus_w; *tocadas = mus_r; }
+
 #define TAXA        22050
 #define BLOCO       32
 #define BUF_STREAM  8192
@@ -61,6 +123,20 @@ static motor_t eu, riv;
 static float riv_vol, riv_pan = 0.5f, riv_dop = 1.0f, corte, wg, wg_f;
 static float derrap, grama, pn_a, pn_b, uivo_fase, uivo_lfo, gr_filtro;
 static float tc_vol, tc_a, tc_b, tc_fase;
+/* TORCIDA (nova): 3 setores (esq., centro, dir.), cada um = ruído por dois filtros de
+ * FORMANTE (vogais "ô"/"é" de multidão) com volume próprio que sobe e desce devagar;
+ * VIBRAÇÃO (rugido) disparada por eventos; CORNETAS de ar, APITOS e BATUCADA (surdo +
+ * tamborim em ritmo de samba) quando há gente perto */
+typedef struct { float lp1, bp1, lp2, bp2, amp, alvo, t; } setor_t;
+static setor_t setor[3];
+static volatile float pedido_vibra;
+static float vibra, vibra_alvo;
+static uint32_t tc_rnd = 0x12345u;
+static inline float tc_aleat(void) { tc_rnd ^= tc_rnd << 13; tc_rnd ^= tc_rnd >> 17; tc_rnd ^= tc_rnd << 5; return (tc_rnd & 0xFFFF) / 65535.0f; }
+static float corn_fase, corn_inc, corn_env, corn_vib, corn_pan, corn_t;   /* corneta */
+static float ap_fase, ap_inc, ap_env, ap_t, ap_pan;                       /* apito */
+static float bat_t, sur_fase, sur_inc, sur_env, tam_env, tam_f;          /* batucada */
+static int bat_passo;
 /* efeitos curtos */
 static float bip_env, bip_fase, bip_inc, bat_env, bat_filtro;
 static float ch_vol, ag_vol, ch_a, ch_b, ch_grave, tv_env, tv_f1, tv_f2, tv_estalo;
@@ -201,7 +277,47 @@ static void sintetizar(int16_t *saida, int n) {
         grama   += (alvo_grama - grama) * 0.2f;
         tc_vol  += (alvo_torcida - tc_vol) * 0.01f;
         tc_fase += 0.000035f * m; if(tc_fase > 1.0f) tc_fase -= 1.0f;
-        float g_torcida = tc_vol * (0.12f + 0.06f * seno_rapido(tc_fase));
+        float g_torcida = tc_vol * 0.16f;
+        /* setores: cada um persegue um volume sorteado de tempos em tempos */
+        for(int k = 0; k < 3; k++) {
+            setor_t *st = &setor[k];
+            st->t -= m;
+            if(st->t <= 0) { st->alvo = 0.45f + 0.55f * tc_aleat(); st->t = (0.6f + 1.8f * tc_aleat()) * TAXA; }
+            st->amp += (st->alvo - st->amp) * 0.0035f * m / BLOCO;
+        }
+        if(pedido_vibra > 0) { if(pedido_vibra > vibra_alvo) vibra_alvo = pedido_vibra; pedido_vibra = 0; }
+        vibra += (vibra_alvo - vibra) * (vibra_alvo > vibra ? 0.02f : 0.004f) * m / BLOCO;
+        vibra_alvo *= 1.0f - 0.0009f * m / BLOCO;                    /* o rugido dura ~3 s */
+        /* formantes sobem com a vibração (grito mais aberto) */
+        float fa = 0.17f + 0.05f * vibra, fb = 0.44f + 0.08f * vibra; /* coeficientes dos filtros (~650 e ~1700 Hz) */
+        float g_vibra = 1.0f + 1.6f * vibra;
+        int ativo_tc = tc_vol > 0.35f;
+        /* corneta: tom de ~330-460 Hz com vibrato, 0,5-1,2 s, de vez em quando */
+        corn_t -= m;
+        if(ativo_tc && corn_t <= 0) {
+            if(tc_aleat() < 0.5f + 0.4f * vibra) {
+                corn_inc = (330.0f + 130.0f * tc_aleat()) / TAXA; corn_env = 0.9f; corn_pan = tc_aleat();
+            }
+            corn_t = (1.5f + 4.0f * tc_aleat()) * TAXA * (1.0f - 0.6f * vibra);
+        }
+        /* apito: trinado agudo, curto */
+        ap_t -= m;
+        if(ativo_tc && ap_t <= 0) {
+            if(tc_aleat() < 0.4f) { ap_inc = (2600.0f + 700.0f * tc_aleat()) / TAXA; ap_env = 0.8f; ap_pan = tc_aleat(); }
+            ap_t = (2.0f + 5.0f * tc_aleat()) * TAXA;
+        }
+        /* batucada (~105 bpm): surdo nos tempos 1 e 3 (o 3 mais forte), tamborim em semicolcheias */
+        bat_t -= m;
+        if(bat_t <= 0) {
+            bat_t += TAXA * 60.0f / 105.0f / 4.0f;                     /* semicolcheia */
+            if(ativo_tc) {
+                int p16 = bat_passo & 15;
+                if(p16 == 0 || p16 == 8) { sur_inc = 72.0f / TAXA; sur_env = p16 == 8 ? 1.0f : 0.7f; sur_fase = 0; }
+                static const uint8_t TAM[16] = { 1,0,1,1, 0,1,0,1, 1,0,1,1, 0,1,1,0 };
+                if(TAM[p16]) tam_env = (p16 & 3) == 0 ? 0.6f : 0.35f;
+            }
+            bat_passo++;
+        }
         uivo_lfo += 0.004f * m; if(uivo_lfo > 1.0f) uivo_lfo -= 1.0f;
         float uivo_inc = (820.0f + 90.0f * seno_rapido(uivo_lfo)) / TAXA;
 
@@ -245,12 +361,48 @@ static void sintetizar(int16_t *saida, int n) {
                 gr = gr_filtro * grama * 0.9f;
             }
             /* torcida */
+            float tc_e = 0, tc_d = 0;
             if(tem_torcida) {
-                float r2 = ruido();
-                tc_a += 0.30f * (r2 - tc_a);
-                tc_b += 0.04f * (r2 - tc_b);
-                tc = (tc_a - tc_b) * g_torcida;
+                float vz[3];
+                for(int k = 0; k < 3; k++) {                     /* vozes: 2 formantes por setor */
+                    setor_t *st = &setor[k];
+                    float r2 = ruido() * 0.5f + tc_aleat() - 0.5f;
+                    st->lp1 += fa * st->bp1; st->bp1 += fa * (r2 - st->lp1 - 0.55f * st->bp1);
+                    st->lp2 += fb * st->bp2; st->bp2 += fb * (r2 - st->lp2 - 0.8f * st->bp2);
+                    vz[k] = (st->bp1 * 0.9f + st->bp2 * 0.55f) * st->amp;
+                }
+                float g = g_torcida * g_vibra;
+                tc_e = (vz[0] * 0.85f + vz[1] * 0.55f + vz[2] * 0.2f) * g;
+                tc_d = (vz[2] * 0.85f + vz[1] * 0.55f + vz[0] * 0.2f) * g;
+                if(corn_env > 0.001f) {                          /* corneta: onda "quadrada" suave com vibrato */
+                    corn_vib += 5.5f / TAXA; if(corn_vib > 1.0f) corn_vib -= 1.0f;
+                    corn_fase += corn_inc * (1.0f + 0.012f * seno_rapido(corn_vib)); if(corn_fase >= 1.0f) corn_fase -= 1.0f;
+                    float sq = limitar_suave(seno_rapido(corn_fase) * 3.0f) * corn_env * 0.10f * tc_vol;
+                    tc_e += sq * (1.0f - corn_pan); tc_d += sq * corn_pan;
+                    corn_env *= corn_env > 0.5f ? 0.99997f : 0.9993f;
+                }
+                if(ap_env > 0.001f) {                            /* apito com trinado */
+                    ap_fase += ap_inc * (1.0f + 0.04f * (((int)(ap_env * 60) & 1) ? 1 : -1)); if(ap_fase >= 1.0f) ap_fase -= 1.0f;
+                    float w = seno_rapido(ap_fase) * ap_env * 0.05f * tc_vol;
+                    tc_e += w * (1.0f - ap_pan); tc_d += w * ap_pan;
+                    ap_env *= 0.99985f;
+                }
+                if(sur_env > 0.001f) {                           /* surdo: grave que cai de tom */
+                    sur_fase += sur_inc; if(sur_fase >= 1.0f) sur_fase -= 1.0f;
+                    sur_inc *= 0.99997f;
+                    float sd = seno_rapido(sur_fase) * sur_env * 0.30f * tc_vol;
+                    tc_e += sd; tc_d += sd;
+                    sur_env *= 0.99955f;
+                }
+                if(tam_env > 0.001f) {                           /* tamborim: estalo agudo curto */
+                    float r3 = ruido();
+                    tam_f += 0.6f * (r3 - tam_f);
+                    float tb = (r3 - tam_f) * tam_env * 0.07f * tc_vol;
+                    tc_e += tb * 0.6f; tc_d += tb;
+                    tam_env *= 0.9965f;
+                }
             }
+            (void)tc;
 
             /* efeitos curtos */
             float fx = 0;
@@ -286,10 +438,36 @@ static void sintetizar(int16_t *saida, int n) {
             fx += chv;
 
             float centro = mot + pneu + gr + fx;
-            float e = (centro + rv * riv_e + tc) * 0.82f, d = (centro + rv * riv_d + tc) * 0.82f;   /* volume geral */
+            float e = (centro + rv * riv_e + tc_e) * 0.82f, d = (centro + rv * riv_d + tc_d) * 0.82f;   /* volume geral */
 #ifdef DIAG_SOM
             if(fabsf(e) > 1.0f || fabsf(d) > 1.0f) diag_clip++;
 #endif
+            jogo_g += ((jogo_mudo ? 0.0f : jogo_vol) - jogo_g) * 0.0008f;   /* menu: o som da corrida some suave */
+            e *= jogo_g; d *= jogo_g;
+            if(pedido_ui) {                    /* clique curto e limpo (seno com envelope) */
+                int k = pedido_ui; pedido_ui = 0;
+                float f0 = k == 1 ? 1180.0f : k == 2 ? 1560.0f : k == 3 ? 880.0f : 740.0f;
+                float f1 = k == 3 ? 1760.0f : k == 4 ? 520.0f : f0;
+                ui_inc = f0 / TAXA; ui_dinc = (f1 - f0) / TAXA / (0.09f * TAXA); ui_env = 1.0f; ui_t = 0;
+            }
+            if(ui_env > 0.001f) {
+                ui_fase += ui_inc; if(ui_fase >= 1.0f) ui_fase -= 1.0f;
+                ui_inc += ui_dinc;
+                float atk = ui_t < 0.004f * TAXA ? ui_t / (0.004f * TAXA) : 1.0f;
+                float sv = seno_rapido(ui_fase) * ui_env * atk * 0.22f;
+                e += sv; d += sv;
+                ui_env *= 0.99925f; ui_t += 1.0f;
+                if(ui_t > 0.12f * TAXA) ui_env *= 0.996f;
+            }
+            if(mus_limpar) { mus_r = mus_w; mus_limpar = 0; }
+            {   /* música do CD (com fade quando o volume muda) */
+                mus_g += (mus_vol - mus_g) * 0.0005f;
+                if(mus_w != mus_r) {
+                    uint32_t k = mus_r & (MUS_N - 1);
+                    e += mus_anel[2 * k] * (mus_g / 32768.0f); d += mus_anel[2 * k + 1] * (mus_g / 32768.0f);
+                    mus_r++;
+                }
+            }
             e = limitar_suave(e); d = limitar_suave(d);
             saida[2 * (ini + i)]     = (int16_t)(e * 30000.0f);
             saida[2 * (ini + i) + 1] = (int16_t)(d * 30000.0f);
@@ -345,6 +523,7 @@ void som_iniciar(void) {
     snd_stream_init();
     stream = snd_stream_alloc(callback, BUF_STREAM);
     snd_stream_start(stream, TAXA, 1);
+    thd_create(1, mus_thread, NULL);
 }
 
 void som_atualizar(void) {
@@ -361,6 +540,7 @@ void som_rival(float rpm, float volume, float pan, float doppler) {
     alvo_riv_rpm = rpm; alvo_riv_vol = volume; alvo_riv_pan = pan; alvo_riv_dop = doppler;
 }
 void som_torcida(float volume) { alvo_torcida = volume; }
+void som_torcida_vibra(float forca) { pedido_vibra = forca; }
 void som_bip(int largada) { pedido_bip = largada ? 2 : 1; }
 void som_batida(float volume) { pedido_batida_vol = volume; pedido_batida = 1; }
 void som_chuva(float chuva, float agua_pneu) { alvo_chuva = chuva; alvo_agua = agua_pneu; }

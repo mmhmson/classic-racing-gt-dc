@@ -727,6 +727,132 @@ def textura_vq_mip(img):
     return dados + bytes((-len(dados)) % 32)
 
 
+def textura_vq_mip_4444(rgba):
+    """VQ ARGB4444 COM MIPMAPS (a cor dos níveis menores é pesada pelo alfa, como no jogo)"""
+    a = rgba.astype(np.float32); n = a.shape[0]
+    niveis = []
+    while True:
+        niveis.append(a)
+        if n == 1: break
+        r = a.reshape(n // 2, 2, n // 2, 2, 4)
+        al = r[..., 3:4]
+        cor = (r[..., :3] * al).sum((1, 3)) / np.maximum(al.sum((1, 3)), 1e-3)
+        a = np.concatenate([cor, al.mean((1, 3))], -1); n //= 2
+    blocos = []
+    for l in niveis:
+        m = l.shape[0]
+        if m == 1: b = np.repeat(l.reshape(1, 4), 4, 0).reshape(1, 16)
+        else: b = l.reshape(m // 2, 2, m // 2, 2, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16)
+        blocos.append(b)
+    X = np.concatenate(blocos); X[:, 3::4] *= 2.0
+    rs = np.random.RandomState(5)
+    amostra = X[rs.choice(len(X), min(len(X), 50000), replace=False)]
+    C = amostra[rs.choice(len(amostra), 256, replace=False)].copy()
+    for _ in range(14):
+        d = (amostra * amostra).sum(1)[:, None] - 2 * amostra @ C.T + (C * C).sum(1)[None, :]
+        lab = d.argmin(1)
+        for k in range(256):
+            m = lab == k
+            C[k] = amostra[m].mean(0) if m.any() else amostra[rs.randint(len(amostra))]
+    def idx_de(b):
+        b = b.copy(); b[:, 3::4] *= 2.0
+        out = np.zeros(len(b), np.uint8)
+        for i in range(0, len(b), 32768):
+            q = b[i:i + 32768]
+            d = (q * q).sum(1)[:, None] - 2 * q @ C.T + (C * C).sum(1)[None, :]
+            out[i:i + 32768] = d.argmin(1)
+        return out
+    Cc = C.copy(); Cc[:, 3::4] /= 2.0
+    Cb = Cc.reshape(256, 2, 2, 4)
+    cb = np.zeros((256, 4), np.uint16)
+    for k, (dy, dx) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
+        c = (np.clip(np.round(Cb[:, dy, dx]), 0, 255).astype(np.uint16) >> 4)
+        cb[:, k] = (c[:, 3] << 12) | (c[:, 0] << 8) | (c[:, 1] << 4) | c[:, 2]
+    partes = []
+    for l, b in zip(reversed(niveis), reversed(blocos)):
+        m = l.shape[0]
+        ids = idx_de(b)
+        if m == 1: partes.append(ids)
+        else:
+            q = m // 2
+            out = np.zeros(q * q, np.uint8); out[twid_tab(q).ravel()] = ids
+            partes.append(out)
+    dados = cb.astype('<u2').tobytes() + b"".join(x.tobytes() for x in partes)
+    return dados + bytes((-len(dados)) % 32)
+
+
+def vq_sem_mip_4444(rgba):
+    """VQ SEM mipmap em ARGB4444 (logo e fonte, com transparência)"""
+    a = rgba.astype(np.float32); n = a.shape[0]
+    a[..., :3] *= a[..., 3:4] / 255.0 * 0 + 1
+    X = a.reshape(n // 2, 2, n // 2, 2, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 16)
+    Xw = X.copy(); Xw[:, 3::4] *= 2.0                      # o alfa pesa mais (borda limpa)
+    rs = np.random.RandomState(9)
+    amostra = Xw[rs.choice(len(Xw), min(len(Xw), 60000), replace=False)]
+    C = amostra[rs.choice(len(amostra), 256, replace=False)].copy()
+    for _ in range(16):
+        d = (amostra * amostra).sum(1)[:, None] - 2 * amostra @ C.T + (C * C).sum(1)[None, :]
+        lab = d.argmin(1)
+        for k in range(256):
+            m = lab == k
+            C[k] = amostra[m].mean(0) if m.any() else amostra[rs.randint(len(amostra))]
+    ids = np.zeros(len(Xw), np.uint8)
+    for i in range(0, len(Xw), 32768):
+        b = Xw[i:i + 32768]
+        d = (b * b).sum(1)[:, None] - 2 * b @ C.T + (C * C).sum(1)[None, :]
+        ids[i:i + 32768] = d.argmin(1)
+    C[:, 3::4] /= 2.0
+    Cb = C.reshape(256, 2, 2, 4)
+    cb = np.zeros((256, 4), np.uint16)
+    for k, (dy, dx) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
+        c = (np.clip(np.round(Cb[:, dy, dx]), 0, 255).astype(np.uint16) >> 4)
+        cb[:, k] = (c[:, 3] << 12) | (c[:, 0] << 8) | (c[:, 1] << 4) | c[:, 2]
+    q = n // 2
+    out = np.zeros(q * q, np.uint8)
+    out[twid_tab(q).ravel()] = ids
+    dados = cb.astype('<u2').tobytes() + out.tobytes()
+    return dados + bytes((-len(dados)) % 32)
+
+
+def vq_sem_mip(img):
+    """VQ (256 blocos 2x2) SEM mipmap, para imagens grandes (tela de título 1024x1024):
+    o mesmo formato de textura_vq_mip, só com o nível maior; distâncias em pedaços"""
+    a = img.astype(np.float32); n = a.shape[0]
+    X = a.reshape(n // 2, 2, n // 2, 2, 3).transpose(0, 2, 1, 3, 4).reshape(-1, 12)
+    rs = np.random.RandomState(7)
+    amostra = X[rs.choice(len(X), min(len(X), 60000), replace=False)]
+    C = amostra[rs.choice(len(amostra), 256, replace=False)].copy()
+    for _ in range(14):
+        d = (amostra * amostra).sum(1)[:, None] - 2 * amostra @ C.T + (C * C).sum(1)[None, :]
+        lab = d.argmin(1)
+        for k in range(256):
+            m = lab == k
+            C[k] = amostra[m].mean(0) if m.any() else amostra[rs.randint(len(amostra))]
+    ids = np.zeros(len(X), np.uint8)
+    for i in range(0, len(X), 32768):
+        b = X[i:i + 32768]
+        d = (b * b).sum(1)[:, None] - 2 * b @ C.T + (C * C).sum(1)[None, :]
+        ids[i:i + 32768] = d.argmin(1)
+    Cb = C.reshape(256, 2, 2, 3)
+    cb = np.zeros((256, 4), np.uint16)
+    for k, (dy, dx) in enumerate([(0, 0), (1, 0), (0, 1), (1, 1)]):
+        c = np.clip(np.round(Cb[:, dy, dx]), 0, 255).astype(np.uint16)
+        cb[:, k] = ((c[:, 0] >> 3) << 11) | ((c[:, 1] >> 2) << 5) | (c[:, 2] >> 3)
+    q = n // 2
+    out = np.zeros(q * q, np.uint8)
+    out[twid_tab(q).ravel()] = ids
+    dados = cb.astype('<u2').tobytes() + out.tobytes()
+    return dados + bytes((-len(dados)) % 32)
+
+
+def para4444_twid(rgba):
+    """ARGB4444 twiddled (quadrada)"""
+    n = rgba.shape[0]
+    v = para4444(rgba).ravel()
+    out = np.zeros(n * n, '<u2'); out[twid_tab(n).ravel()] = v
+    return out.tobytes()
+
+
 def torcida_paleta(img, img2=None):
     """torcida em PALETA de 8 bits (1/2 da memória) com a cadeia de mipmaps
     (níveis menores borrados na horizontal, como no jogo) — layout do PowerVR"""
@@ -935,6 +1061,19 @@ def main():
     junta("relevo_grama", relevo_de(g256.reshape(128, 2, 128, 2, 3).mean((1, 3)), K=6.0))    # capim em relevo
     tf = tufo(); junta("tufo", para4444(tf).tobytes()); mostra("tufo", tf)
     asn = assentos(); junta("assentos_vq", textura_vq_mip(asn)); mostra("assentos", asn)
+    # TELA DE TÍTULO: arte 1024x768 (num quadrado 1024 em VQ), logo 512x256 (em 512x512) e fonte do menu
+    sys.path.insert(0, AQUI); import gerar_titulo
+    # (memória de vídeo curta: tudo em VQ — arte 512, logo 256, fonte 256: ~100 KB no total)
+    from PIL import Image as _I
+    arte = gerar_titulo.arte()                               # 1024x768 em VQ 1024 (264 KB)
+    q = np.zeros((1024, 1024, 3), np.float32); q[:768] = arte; q[768:] = arte[-1:]
+    junta("titulo_arte", vq_sem_mip(q)); mostra("titulo_arte", arte)
+    lg = gerar_titulo.logo()                                 # 512x256 em VQ-4444 512 (66 KB)
+    q = np.zeros((512, 512, 4), np.float32); q[:256] = lg
+    junta("titulo_logo", vq_sem_mip_4444(q)); mostra("titulo_logo", lg)
+    ft, larg_fonte = gerar_titulo.fonte()
+    junta("titulo_fonte", vq_sem_mip_4444(ft))
+    junta("titulo_fim", bytes(32))
     pb = porta_boxe(); junta("porta_vq", textura_vq_mip(pb)); mostra("porta", pb)
     ca = chapa_azul(); junta("chapa_vq", textura_vq_mip(ca)); mostra("chapa", ca)
     junta("fim_vq", bytes(32))
@@ -967,7 +1106,8 @@ def main():
         cimg, c1 = cockpit_arte.fecha(cc, ca)
         junta("volante" + suf, volante.vq_1555(vimg, v1)[0]); mostra("volante" + suf, np.dstack([vimg, v1 * 255.0]))
         junta("cockpit" + suf, volante.vq_1555(cimg, c1)[0]); mostra("cockpit" + suf, np.dstack([cimg, c1 * 255.0]))
-    tn = teto_nuvens(); junta("teto_nuvens", para4444(tn).tobytes()); mostra("teto_nuvens", tn)
+    tn = teto_nuvens(); junta("teto_nuvens", textura_vq_mip_4444(tn)); mostra("teto_nuvens", tn)   # VQ: ~150 KB a menos de VRAM
+    junta("teto_fim", bytes(32))
     import conv_obj                               # modelo .obj de terceiros (opcional, fora do git)
     if conv_obj.disponivel():                     # pinturas do carro .obj, VQ com mipmap
         for k, d in enumerate(conv_obj.obj_texturas(textura_vq_mip)):
@@ -981,6 +1121,7 @@ def main():
         for nome, o in nomes:
             f.write(f"#define TEXB_{nome.upper()} {o}\n")
         f.write(f"#define FACH_FOTO {com_foto}\n")
+        f.write("static const unsigned char FONTE_MENU_LARG[64] = { " + ", ".join(str(x) for x in larg_fonte) + " };\n")
     print("texturas.bin:", ofs, "bytes")
 
 

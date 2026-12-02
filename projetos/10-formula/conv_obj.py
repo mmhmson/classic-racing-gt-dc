@@ -19,7 +19,7 @@ from PIL import Image
 
 AQUI = os.path.dirname(os.path.abspath(__file__))
 PASTA_CAR = os.path.join(AQUI, "modelo_obj")
-PASTA_F1 = os.path.join(AQUI, "modelos_novos", "modelo f1", "carros")
+PASTA_F1 = os.environ.get("CARRO_F1_PASTA") or os.path.join(AQUI, "modelos_novos", "modelo f1", "carros")   # CARRO_F1_PASTA: modelo em outra pasta
 SATURACAO = 1.30          # realce de cor das pinturas antes da compressão VQ
 def _equipes_f1():
     """equipes do modelo f1: lidas de 'equipes.txt' na pasta do modelo (fora do git), uma por
@@ -121,8 +121,26 @@ def partes_f1(V, F, G):
     return parte, rodas
 
 
+def espelhado(caminho):
+    """o cabeçalho do .obj diz 'X=esquerda': o modelo vem espelhado em relação ao jogo"""
+    with open(caminho, encoding="utf-8", errors="ignore") as f:
+        cab = "".join(next(f, "") for _ in range(4))
+    return "X=esquerda" in cab and os.environ.get("SEM_ESPELHO_OBJ") != "1"
+
+
+def modelo_de(equipe):
+    """nome da MALHA da equipe: a do 1º carro (base) se tiver a mesma contagem de faces;
+    senão a própria (ex.: um carro de outra época na mesma grade)"""
+    def nf(e):
+        return sum(1 for ln in open(os.path.join(PASTA_F1, f"{e}.obj"), encoding="utf-8", errors="ignore") if ln.startswith("f "))
+    base = F1_EQUIPES[0][0]
+    return base if equipe == base or nf(equipe) == nf(base) else equipe
+
+
 def converter(caminho, tipo):
     V, T, N, F, G = ler(caminho)
+    if espelhado(caminho):                                  # X=esquerda -> X=direita (a ordem dos cantos é refeita abaixo)
+        V = V * np.array([-1.0, 1, 1]); N = N * np.array([-1.0, 1, 1])
     if tipo == "car": parte, rodas = partes_car(V, F); S, SX = 0.85, 0.80
     else: parte, rodas = partes_f1(V, F, G); S, SX = 1.0, 1.0
     assert len(rodas) == 4, f"{caminho}: achei {len(rodas)} rodas"
@@ -161,10 +179,11 @@ def pinturas():
     return [(os.path.join(PASTA_CAR, f"Team{i + 1:02d}.png"), f"EQUIPE {i + 1:02d}") for i in range(11)]
 
 
-def cores_pinturas(tri):
+def cores_pinturas(tri, tris_por_pint=None):
     """as 2 cores mais presentes na carroceria de cada pintura (k-médias simples)"""
     res = []
-    for arq, _ in pinturas():
+    for ip, (arq, _) in enumerate(pinturas()):
+        if tris_por_pint: tri = tris_por_pint[ip]
         img = Image.open(arq).convert("RGBA")
         a = np.asarray(img, np.float32)
         h, w = a.shape[:2]
@@ -360,10 +379,17 @@ def escrever_h():
         e0 = F1_EQUIPES[0][0]
         m0 = converter(os.path.join(PASTA_F1, f"{e0}.obj"), "f1")
         m1 = converter(os.path.join(PASTA_F1, f"{e0}_lod1.obj"), "f1")
+        mods = [modelo_de(e) for e, _ in F1_EQUIPES]
+        alt = []
+        for m in mods:                                      # malhas extras na ordem das equipes (até 3)
+            if m != e0 and m not in alt: alt.append(m)
+        if len(alt) > 3: print("conv_obj: cabem 3 malhas extras; ignorando", alt[3:]); alt = alt[:3]
+        extras = [(converter(os.path.join(PASTA_F1, f"{a}.obj"), "f1"), converter(os.path.join(PASTA_F1, f"{a}_lod1.obj"), "f1")) for a in alt]
+        idx_mod = [alt.index(m) + 1 if m in alt else 0 for m in mods]
     else:
         m0 = converter(os.path.join(PASTA_CAR, "Car.obj"), "car")
-        m1 = None
-    cores = cores_pinturas(m0[0])
+        m1 = None; extras = []; idx_mod = None
+    cores = cores_pinturas(m0[0], [(extras[k - 1][0] if k else m0)[0] for k in idx_mod] if idx_mod else None)
     nomes = [n for _, n in pinturas()]
     L = [f"/* gerado por conv_obj.py (modelo \"{tipo}\") — eixos e escala do jogo */"]
     L.append(f"#define OBJ_NPINT {len(nomes)}")
@@ -373,6 +399,13 @@ def escrever_h():
     if m1:
         L.append("#define OBJ_TEM_LOD1 1")
         L += malha_h(*m1, "OBJ1", plano)
+    for k, (ma, mb) in enumerate(extras):                   # malhas extras (equipes com carro próprio)
+        px = "OBJ" + "BCD"[k]
+        L.append(f"#define OBJ_TEM_MOD{k + 2} 1")
+        L += malha_h(*ma, px, plano)
+        L += malha_h(*mb, px + "1", plano)
+    if idx_mod:
+        L.append(f"static const uint8_t OBJ_MOD[{len(idx_mod)}] = {{ " + ", ".join(map(str, idx_mod)) + " };   /* 0 = malha base, k = k-ésima malha extra */")
     L.append(f"static const uint32_t OBJ_COR[{len(cores)}][2] = {{")
     for c in cores:
         L.append(f"  {{ 0xFF{c[0]:02X}{c[1]:02X}{c[2]:02X}, 0xFF{c[3]:02X}{c[4]:02X}{c[5]:02X} }},")
@@ -414,17 +447,23 @@ def obj_impostores():
     """atlas RGBA (512, 128, 4) dos impostores (só no modelo f1)"""
     from PIL import ImageEnhance
     from scipy import ndimage as nd
-    tri, _ = converter(os.path.join(PASTA_F1, f"{F1_EQUIPES[0][0]}_lod1.obj"), "f1")
-    ao = oclusao(tri, nraios=32)
-    P = np.array([[c[0] for c in t] for t, p in tri])          # (T, 3, 3)
-    UV = np.array([[c[1] for c in t] for t, p in tri])         # (T, 3, 2)
-    N = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]); N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
-    luz = (0.78 + 0.22 * N[:, 1]) * ao
+    cache = {}
+    def malha(e):                                           # cada equipe com a SUA malha
+        m = modelo_de(e)
+        if m not in cache:
+            tri, _ = converter(os.path.join(PASTA_F1, f"{m}_lod1.obj"), "f1")
+            ao = oclusao(tri, nraios=32)
+            P = np.array([[c[0] for c in t] for t, p in tri])
+            UV = np.array([[c[1] for c in t] for t, p in tri])
+            N = np.cross(P[:, 1] - P[:, 0], P[:, 2] - P[:, 0]); N /= np.linalg.norm(N, axis=1, keepdims=True) + 1e-12
+            cache[m] = (P, UV, N, (0.78 + 0.22 * N[:, 1]) * ao)
+        return cache[m]
     S = 4                                                       # supersampling
     W, H = IMP_W * S, IMP_H * S
     atlas = np.zeros((512, 128, 4), np.float32)
     e = np.radians(IMP_ELEV)
     for L, (arq, _) in enumerate(pinturas()):
+        P, UV, N, luz = malha(F1_EQUIPES[L][0])
         img = Image.open(arq).convert("RGB")
         img = ImageEnhance.Contrast(ImageEnhance.Color(img).enhance(SATURACAO)).enhance(1.06)
         tex = np.asarray(img, np.float32); th, tw = tex.shape[:2]

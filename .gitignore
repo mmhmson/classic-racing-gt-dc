@@ -64,3 +64,6 @@ ferramentas/*
 !ferramentas/mkcdi.sh
 !ferramentas/screenshot.ps1
 !ferramentas/gerar_pista_osm.py
+
+# ---- música do usuário (direitos de terceiros: nunca versionar) ----
+projetos/10-formula/musica/
